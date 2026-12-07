@@ -2,7 +2,7 @@ import fs from 'fs';
 import axios from 'axios';
 
 const GITHUB_TOKEN  = process.env.GITHUB_TOKEN;
-const GITHUB_REPO   = process.env.GITHUB_REPO || 'mohab3mkhh/sukuna';
+const GITHUB_REPO   = process.env.GITHUB_REPO || 'mohabhita01/sukuna';
 const GITHUB_BRANCH = 'main';
 
 // 🔒 الأمر ده لرقم واحد بس (مش لكل المطورين ولا للمنصّبين)
