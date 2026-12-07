@@ -6,7 +6,7 @@ const allowedNumbers = ['201036547166@s.whatsapp.net', '201016855501@s.whatsapp.
 
 // نفس إعدادات احفظ / بدل (حساب جيت هاب الجديد)
 const GITHUB_TOKEN  = process.env.GITHUB_TOKEN;
-const GITHUB_REPO   = process.env.GITHUB_REPO || 'mohab3mkhh/sukuna';
+const GITHUB_REPO   = process.env.GITHUB_REPO || 'mohabhita01/sukuna';
 const GITHUB_BRANCH = 'main';
 
 const getFileSha = async (filePath) => {
