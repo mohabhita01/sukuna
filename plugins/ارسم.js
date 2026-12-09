@@ -32,7 +32,7 @@ const RATIOS = ['1:1', '9:16', '16:9', '3:4', '4:3']
 
 const MODELS = {
     nano: {
-        label: 'Nano Banana Pro', tg: /nano\s*banana\s*pro/i,
+        label: 'Nano Banana', tg: /nano\s*banana/i,   // تليجرام غيّر الاسم من Pro لـ 3 — الاسم بقى مرن
         optionName: 'الجودة', optionEn: 'Quality', options: QUALITIES,
     },
     gpt: {
@@ -67,6 +67,7 @@ async function getClient(i = 0) {
     const apiHash = process.env.TG_API_HASH
     const session = sessions()[i]
     if (!apiId || !apiHash || !session) throw new Error('ENV_MISSING')
+    if (!Number.isInteger(apiId) || apiId < 1 || apiId > 2147483647) throw tgErr('BAD_API_ID', String(process.env.TG_API_ID || '').slice(0, 4) + '…')
     const client = new TelegramClient(new StringSession(session), apiId, apiHash, { connectionRetries: 5 })
     await client.connect()
     console.log(`[TG] ✅ Connected (draw) account ${i + 1}`)
@@ -242,6 +243,7 @@ function explain(e) {
     const c = e?.message
     const x = e?.extra ? `\n\n🔎 ${String(e.extra).slice(0, 400)}` : ''
     if (c === 'ENV_MISSING') return 'متغيرات TG_API_ID / TG_API_HASH / TG_SESSION ناقصة في Railway'
+    if (c === 'BAD_API_ID') return `قيمة TG_API_ID غلط (بتبدأ بـ ${e.extra}). لازم تكون رقم الـ api_id من my.telegram.org`
     if (c === 'BUSY') return 'فيه طلبات كتير شغالة دلوقتي، جرّب بعد شوية'
     if (c === 'NO_MODEL') return `مقدرتش ألاقي زرار النموذج في بوت تليجرام.\nالأزرار اللي ظهرت: ${e.extra || 'ولا حاجة'}`
     if (c === 'NO_SUBMODEL') return `مقدرتش ألاقي زرار Flash في Recraft.\nالأزرار اللي ظهرت: ${e.extra || 'ولا حاجة'}`
