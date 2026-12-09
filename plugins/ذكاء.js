@@ -12,6 +12,11 @@ const IMG_ENDPOINTS = [
 ]
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+const POLL_KEY = process.env.POLLINATIONS_KEY || '' // اختياري: مفتاح من auth.pollinations.ai يشيل حد الطلبات
+let FAILS = []                                       // أسباب الفشل لآخر طلب توليد
+const fail = (name, why) => { FAILS.push(`${name}: ${why}`); console.error('[aiapk:img]', name, why) }
+
 const react = async (conn, m, emoji) => {
   try { await conn.sendMessage(m.chat, { react: { text: emoji, key: m.key } }) } catch {}
 }
@@ -194,9 +199,9 @@ async function tryImageEndpoint(endpoint, prompt) {
         validateStatus: () => true
       })
 
-      if (res.status >= 400 || !res.data) continue
+      if (res.status >= 400 || !res.data) { fail(endpoint.split('/').pop(), `HTTP ${res.status}`); continue }
       const buf = Buffer.from(res.data)
-      if (buf.length < 2000) continue
+      if (buf.length < 2000) { fail(endpoint.split('/').pop(), 'رد صغير'); continue }
 
       const ct = String(res.headers['content-type'] || '').toLowerCase()
       if (ct.includes('image/')) return buf
@@ -218,13 +223,37 @@ async function tryImageEndpoint(endpoint, prompt) {
           if (imgBuf) return imgBuf
         }
       }
-    } catch {}
+    } catch (e) { fail(endpoint.split('/').pop(), e.message) }
   }
 
   return null
 }
 
+// pollinations: الطبقة المجانية بدون مفتاح محدودة (طلب كل ~15 ثانية) فبنستنى ونعيد المحاولة لو رجّع 429
+async function pollinations(prompt, model, tries = 3) {
+  const seed = Math.floor(Math.random() * 1000000)
+  const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?model=${model}&seed=${seed}&width=1024&height=1024&nologo=true`
+  const headers = { 'User-Agent': UA, Accept: 'image/*' }
+  if (POLL_KEY) headers.Authorization = `Bearer ${POLL_KEY}`
+
+  for (let i = 0; i < tries; i++) {
+    try {
+      const r = await axios.get(url, { responseType: 'arraybuffer', timeout: 120000, headers, validateStatus: () => true })
+      const ct = String(r.headers['content-type'] || '').toLowerCase()
+      if (r.status === 200 && ct.includes('image/') && r.data?.length > 2000) return Buffer.from(r.data)
+      fail(`pollinations/${model}`, `HTTP ${r.status}`)
+      if (r.status === 429 || r.status >= 500) { await sleep(16000); continue }
+      break
+    } catch (e) {
+      fail(`pollinations/${model}`, e.message)
+      await sleep(3000)
+    }
+  }
+  return null
+}
+
 async function generateImageBuffer(enPrompt, rawPrompt) {
+  FAILS = []
   const promptsToTry = enPrompt !== rawPrompt ? [enPrompt, rawPrompt] : [enPrompt]
 
   for (const p of promptsToTry) {
@@ -234,14 +263,8 @@ async function generateImageBuffer(enPrompt, rawPrompt) {
     }
   }
 
-  const seed = Math.floor(Math.random() * 1000000)
-  const fallbackUrls = [
-    `https://image.pollinations.ai/prompt/${encodeURIComponent(enPrompt)}?seed=${seed}&width=1024&height=1024&nologo=true`,
-    `https://image.pollinations.ai/prompt/${encodeURIComponent(enPrompt)}?seed=${seed}`
-  ]
-
-  for (const u of fallbackUrls) {
-    const buf = await resolveImageBufferFromSource(u)
+  for (const model of ['flux', 'turbo']) {
+    const buf = await pollinations(enPrompt, model)
     if (buf) return buf
   }
 
@@ -292,7 +315,8 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 
       if (!imgBuf) {
         await react(conn, m, '❌')
-        return m.reply('❌ تعذر توليد الصورة حالياً، جرّب وصفاً آخر.')
+        const why = FAILS.length ? `\n\n_${[...new Set(FAILS)].slice(-4).join(' | ').slice(0, 220)}_` : ''
+        return m.reply('❌ تعذر توليد الصورة حالياً، جرّب وصفاً آخر.' + why)
       }
 
       const caption = enPrompt !== prompt
