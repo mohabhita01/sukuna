@@ -9,6 +9,7 @@ import { downloadMediaMessage } from '@whiskeysockets/baileys'
 
 const UA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Mobile Safari/537.36'
 const IMGBB_KEY = process.env.IMGBB_KEY || ''
+const DEBUG = true // بيبعت الصورة اللي البوت حمّلها + متوسط السطوع (اقفلها بعد التشخيص)
 
 // ─── كشف الصورة ───────────────────────────────────────────────────
 function findImageMessage(m) {
@@ -58,7 +59,13 @@ async function normalizeImage(buf) {
   const meta = await sharp(buf).metadata()
   if (!meta.width || !meta.height) throw new Error('الملف اللي اتحمّل مش صورة سليمة')
   const out = await sharp(buf).rotate().flatten({ background: '#ffffff' }).jpeg({ quality: 95 }).toBuffer()
-  return { out, meta }
+  // متوسط السطوع (0 = أسود، 255 = أبيض) للتأكد إن الصورة نفسها مش بيضا
+  let brightness = null
+  try {
+    const st = await sharp(out).stats()
+    brightness = Math.round(st.channels.reduce((a, c) => a + c.mean, 0) / st.channels.length)
+  } catch {}
+  return { out, meta, brightness, alpha: !!meta.hasAlpha }
 }
 
 // ─── Catbox (دائم) ─────────────────────────────────────────────────
@@ -124,12 +131,19 @@ let handler = async (m, { conn, usedPrefix, command }) => {
       const n = await normalizeImage(buf)
       upBuf = n.out
       meta = n.meta
+      meta.brightness = n.brightness
+      meta.alpha = n.alpha
+      console.log(`[IBB] مصدر: format=${meta.format} ${meta.width}x${meta.height} alpha=${meta.alpha} brightness=${meta.brightness} bytes=${buf.length}`)
     } catch (e) {
       console.error('[IBB:normalize]', e.message)
       throw new Error('الصورة اللي اتحمّلت من واتساب مش سليمة (' + buf.length + ' بايت). جرّب ترد على الصورة الأصلية مش على نسخة معاد توجيهها')
     }
 
     const name = `img_${Date.now()}.jpg`
+    if (DEBUG) {
+      try { await conn.sendMessage(m.chat, { image: upBuf, caption: `🧪 دي الصورة اللي البوت حمّلها قبل الرفع\nالسطوع: ${meta.brightness}/255 | الأصل: ${meta.format}${meta.alpha ? ' (فيها شفافية)' : ''}` }, { quoted: m }) } catch {}
+    }
+
     const errors = []
     let catboxUrl = null
     let imgbb = null
