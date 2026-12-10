@@ -188,15 +188,21 @@ const queues = new Map()    // chat -> {p, n}
 const lastUse = new Map()   // user -> ts
 
 // ───────── كتالوج الأوامر (بيتبني تلقائي من البلجنز) ─────────
+// بيرجّع أسماء الأمر + loose=true لو الـ regex معقد (بياخد باراميتر بعد الاسم)
 function cmdNames(p) {
-  let c = p.command
-  if (typeof c === 'string') return [c]
-  if (Array.isArray(c)) return c.filter(x => typeof x === 'string')
+  const c = p.command
+  if (typeof c === 'string') return { names: [c], loose: false }
+  if (Array.isArray(c)) return { names: c.filter(x => typeof x === 'string'), loose: false }
   if (c instanceof RegExp) {
-    const mt = c.source.match(/^\^?\(?(?:\?:)?([\w؀-ۿ|_-]+)\)?\$?$/)
-    if (mt) return mt[1].split('|').filter(Boolean)
+    const src = c.source
+    let mt = src.match(/^\^?\(?(?:\?:)?([\w؀-ۿ|_-]+)\)?\$?$/)
+    if (mt) return { names: mt[1].split('|').filter(Boolean), loose: false }
+    mt = src.match(/^\^?\((?:\?:)?([\w؀-ۿ|_-]+)\)/)          // (اسم|اسم2)...
+    if (mt) return { names: mt[1].split('|').filter(Boolean), loose: true }
+    mt = src.match(/^\^?(?:\(\?:)?([\w؀-ۿ_-]+)/)             // اركب[_ ]?.+
+    if (mt) return { names: [mt[1]], loose: true }
   }
-  return []
+  return { names: [], loose: false }
 }
 
 const catCache = {}
@@ -208,12 +214,12 @@ function buildCatalog(isOwner) {
   for (const [file, p] of Object.entries(global.plugins || {})) {
     if (!p || p.disabled) continue
     if (!isOwner && (p.rowner || p.owner || p.mods || p.premium)) continue
-    const names = cmdNames(p)
+    const { names, loose } = cmdNames(p)
     if (!names.length || names.some(n => BLOCK.has(n.toLowerCase()))) continue
     const help = [].concat(p.help || []).filter(x => typeof x === 'string').join(' | ')
     const tags = [].concat(p.tags || []).filter(x => typeof x === 'string').join(',')
     const base = file.replace(/\.js$/i, '').split('/').pop()
-    const desc = (names.map(n => DESCS[n]).find(Boolean) || help || '').replace(/\s+/g, ' ').slice(0, 110)
+    const desc = ((names.map(n => DESCS[n]).find(Boolean) || help || '') + (loose ? ` (يقبل باراميتر بعد الاسم: .${names[0]} <كلمة>)` : '')).replace(/\s+/g, ' ').slice(0, 130)
     const extra = []
     if (tags) extra.push(`[${tags}]`)
     if (!names.includes(base)) extra.push(`(ملف: ${base})`)
@@ -230,6 +236,8 @@ function buildSystem(catalog) {
 عندك أوامر جاهزة في البوت (القائمة تحت). مهمتك تفهم المعنى مش الكلمة بس، وتختار أنسب أمر:
 - لو المستخدم طلب حاجة أمر بينفذها (أغنية، صوت، فيديو، تحميل، تطبيق أو لعبة، مواعيد صلاة، ستيكر، صورة، لعبة، معلومات...) اختار الأمر المناسب من القائمة بحسب وصفه واستخرج الباراميتر فقط (زي اسم الأغنية أو التطبيق) من غير كلمات الطلب زي "هاتلي" و"نزلي" و"عايز".
 - اسم الأمر لازم يكون منسوخ بالظبط من القائمة (الاسم الأول أو أي اسم بديل).
+- لو المستخدم كتب اسم أمر بنفسه (حتى بشرطة سفلية زي اركب_دوما أو "اركب دوما") نفّذه فورًا: الاسم الأساسي في command وباقي الكلام في args. الأوامر اللي مكتوب قدامها "يقبل باراميتر" بتاخد اسم أو كلمة بعد اسمها.
+- ممنوع تقول إن أمر مش موجود قبل ما تراجع القائمة كلها بالمعنى، ومتتهمش المستخدم إنه بيألف.
 - لو الأمر محتاج باراميتر والمستخدم مقالوش، اسأله عليه بـ chat.
 - لو سأل "بتعمل إيه" أو "إيه أوامرك" لخّص له أهم الحاجات اللي بتعملها من القائمة في سطرين بـ chat.
 - لو مفيش أمر مناسب أو الكلام دردشة عادية، رد بنفسك بـ chat. متخترعش أوامر مش في القائمة.
@@ -264,7 +272,15 @@ function parseAI(raw) {
 
 function resolveCommand(cat, name) {
   const n = String(name || '').replace(/^[.!#/]/, '').trim().toLowerCase()
-  return cat.map.get(n) || cat.map.get(n.split(/\s+/)[0])
+  const direct = cat.map.get(n) || cat.map.get(n.split(/\s+/)[0])
+  if (direct) return { canon: direct, extra: '' }
+  // اركب_دوما → الأمر "اركب" والباراميتر "دوما"
+  const i = n.indexOf('_')
+  if (i > 0) {
+    const c = cat.map.get(n.slice(0, i))
+    if (c) return { canon: c, extra: n.slice(i + 1) }
+  }
+  return null
 }
 
 // ───────── تنفيذ أمر ─────────
@@ -318,10 +334,11 @@ async function process_(conn, m, isOwner) {
 
   let remember = ''
   if (out.action === 'command' && out.command) {
-    const canon = resolveCommand(cat, out.command)
+    const rc = resolveCommand(cat, out.command)
+    const canon = rc?.canon
     if (canon) {
       if (out.reply) await conn.sendMessage(chat, { text: String(out.reply) }, { quoted: m })
-      const args = String(out.args || '').trim()
+      const args = [rc.extra, String(out.args || '').trim()].filter(Boolean).join(' ')
       fire(conn, m, `${PREFIX}${canon}${args ? ' ' + args : ''}`)
       remember = `${out.reply ? out.reply + ' ' : ''}[نفّذت ${PREFIX}${canon}${args ? ' ' + args : ''}]`
     } else {
@@ -398,6 +415,7 @@ const handler = async (m, { conn, args }) => {
     return m.reply(cfg.mode === 'all' ? '✅ هرد على كل الرسايل.' : '✅ هرد بس لو اتنادى عليا.')
   }
   const cat = buildCatalog(checkOwner(m))
+  if (['قائمة', 'اوامر', 'list'].includes(a)) return m.reply(cat.text || 'مفيش أوامر.')
   m.reply(`🤖 *AI* ${cfg.on ? 'شغال ✅' : 'مقفول 🔒'}\nالوضع: ${cfg.mode === 'mention' ? 'منشن' : 'كله'}\nأوامر فاهمها: ${cat.map.size}\n\n• ai فتح / ai قفل\n• ${PREFIX}ذكاء كله / ${PREFIX}ذكاء منشن`)
 }
 handler.help = ['ذكاء']
