@@ -434,14 +434,6 @@ handler.before = async function (message, { conn }) {
 
   const ownerUserId = rest.slice(0, lastUnderscore);
   const idx = parseInt(rest.slice(lastUnderscore + 1), 10);
-  const currentUserId = message.sender || message.key?.participant || message.key?.remoteJid;
-
-  if (ownerUserId && currentUserId && ownerUserId !== currentUserId) {
-    await send(conn, message, sukunaStyle('⚠️ 𝑵 𝑶 𝑻  𝒀 𝑶 𝑼 𝑹 𝑺', [
-      'هذه القائمة خاصة بصاحب الطلب فقط'
-    ]));
-    return true;
-  }
 
   const tracks = pendingSelections.get(ownerUserId);
   if (!tracks || isNaN(idx) || !tracks[idx]) {
