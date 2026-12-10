@@ -5,7 +5,23 @@ import axios from 'axios'
    𝑺𝑼𝑲𝑼𝑵𝑨 SIMSIMI
 ═══════════════════════════════════════ */
 
-const API_URL = 'https://engez.a7a.online/api/v1/ai/ai/simsimi'
+/* مصادر الـ API بالترتيب. لو واحد وقع بيجرب اللي بعده.
+   لإضافة مصدر جديد: ضيف object فيه url و params(query) و parse(data) */
+const SOURCES = [
+  {
+    name: 'engez',
+    url: 'https://engez.a7a.online/api/v1/ai/ai/simsimi',
+    params: q => ({ action: 'تكلم', message: q }),
+    parse: d => (d?.success ? d.response?.reply : null)
+  },
+  {
+    name: 'simsimi-official',
+    url: 'https://api.simsimi.vn/v1/simtalk',
+    method: 'post',
+    form: q => new URLSearchParams({ text: q, lc: 'ar' }).toString(),
+    parse: d => d?.message
+  }
+]
 
 function panel(title, body) {
   return `🌊 *${title}*\n\n${body}`
@@ -32,71 +48,37 @@ async function send(conn, m, text) {
   }
 }
 
-/* استخراج الرد من أي شكل للـ response */
-function extractReply(data) {
-  if (!data) return null
-  if (typeof data === 'string') return data.trim() || null
+/* جرّب كل المصادر بالترتيب */
+async function getSimSimiResponse(query) {
+  let lastError
 
-  const candidates = [
-    data.response?.reply,
-    data.response?.message,
-    data.response?.text,
-    typeof data.response === 'string' ? data.response : null,
-    data.reply,
-    data.message,
-    data.result,
-    data.data?.reply,
-    data.data?.message,
-    data.data
-  ]
+  for (const src of SOURCES) {
+    try {
+      const config = {
+        url: src.url,
+        method: src.method || 'get',
+        timeout: 15000,
+        headers: { 'User-Agent': 'Mozilla/5.0' }
+      }
 
-  for (const c of candidates) {
-    if (typeof c === 'string' && c.trim()) return c.trim()
+      if (src.params) config.params = src.params(query)
+      if (src.form) {
+        config.data = src.form(query)
+        config.headers['Content-Type'] = 'application/x-www-form-urlencoded'
+      }
+
+      const { data } = await axios.request(config)
+      const reply = src.parse(data)
+
+      if (typeof reply === 'string' && reply.trim()) return reply.trim()
+      console.warn(`[SIMSIMI] ${src.name}: رد فاضي أو شكله مختلف`, JSON.stringify(data)?.slice(0, 200))
+    } catch (e) {
+      lastError = e
+      console.error(`[SIMSIMI] ${src.name} فشل:`, e.code || e.response?.status || e.message)
+    }
   }
-  return null
-}
 
-/* SIMSIMI API */
-async function getSimSimiResponse(query, attempt = 1) {
-  try {
-    const response = await axios.get(API_URL, {
-      params: { action: 'تكلم', message: query },
-      timeout: 20000,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36',
-        'Accept': 'application/json, text/plain, */*'
-      },
-      validateStatus: () => true // مانرميش error على الـ status، هنفحصه بنفسنا
-    })
-
-    console.log('[SIMSIMI] status:', response.status)
-    console.log('[SIMSIMI] data:', JSON.stringify(response.data)?.slice(0, 500))
-
-    if (response.status >= 500) {
-      throw new Error(`API_DOWN_${response.status}`)
-    }
-    if (response.status >= 400) {
-      throw new Error(`API_BAD_REQUEST_${response.status}`)
-    }
-
-    const reply = extractReply(response.data)
-    if (reply) return reply
-
-    return 'مش لاقي رد مناسب للكلام ده 🤔'
-  } catch (error) {
-    console.error(`[SIMSIMI API ERROR] attempt ${attempt}:`, error.code || '', error.message)
-
-    // retry مرة واحدة لو المشكلة شبكة أو timeout أو 5xx
-    const retryable =
-      ['ECONNABORTED', 'ETIMEDOUT', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN'].includes(error.code) ||
-      String(error.message).startsWith('API_DOWN_')
-
-    if (attempt < 2 && retryable) {
-      await new Promise(r => setTimeout(r, 1500))
-      return getSimSimiResponse(query, attempt + 1)
-    }
-    throw error
-  }
+  throw lastError || new Error('كل المصادر فشلت')
 }
 
 /* HANDLER */
@@ -121,7 +103,7 @@ const handler = async (m, { conn, text, args }) => {
     await send(conn, m, panel('𝑺𝑼𝑲𝑼𝑵𝑨 𝑺𝒊𝒎𝒔𝒊𝒎𝒊', `🐤 *سمسم:* ${reply}`))
 
   } catch (error) {
-    console.error('[𝑺𝑼𝑲𝑼𝑵𝑨 SIMSIMI ERROR]', error.stack || error.message || error)
+    console.error('[𝑺𝑼𝑲𝑼𝑵𝑨 SIMSIMI ERROR]', error.message || error)
     await react(conn, m, '🚫')
     return send(conn, m, panel('𝑺𝑼𝑲𝑼𝑵𝑨 𝑺𝒊𝒎𝒔𝒊𝒎𝒊', `🔶️ البوت في وقت الصيانة الآن، حاول مرة أخرى بعد قليل.`))
   }
