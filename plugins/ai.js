@@ -1,4 +1,4 @@
-// plugins/ai.js  —  مساعد ذكي بيفهم كل أوامر البوت ويشغّلها لوحده (بيستخدم GPTFree)
+// plugins/ai.js  —  مساعد ذكي بيفهم كل أوامر البوت ويشغّلها لوحده (Gemini أولًا، GPTFree احتياطي)
 //
 // ai فتح  → يشغّل الـ AI في الشات ده      |  ai قفل → يقفله
 // .ذكاء كله → يرد على أي رسالة            |  .ذكاء منشن → يرد بس لو اتنادى (اسم البوت / ai / بوت / ريبلاي عليه)
@@ -86,6 +86,86 @@ async function askGPTFree(prompt) {
   throw new Error('GPTFree مردش')
 }
 
+// ───────── Gemini (نفس طريقة بلجن جيميني.js بتاعك، من غير مفتاح) ─────────
+async function gemini({ message, instruction = '', sessionId = null }) {
+  let resumeArray = null, cookie = null, savedInstruction = instruction
+  if (sessionId) {
+    try {
+      const sd = JSON.parse(Buffer.from(sessionId, 'base64').toString())
+      resumeArray = sd.resumeArray; cookie = sd.cookie
+      savedInstruction = instruction || sd.instruction || ''
+    } catch {}
+  }
+  if (!cookie) {
+    const { headers } = await axios.post(
+      'https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=maGuAc&source-path=%2F&bl=boq_assistant-bard-web-server_20250814.06_p1&f.sid=-7816331052118000090&hl=en-US&_reqid=173780&rt=c',
+      'f.req=%5B%5B%5B%22maGuAc%22%2C%22%5B0%5D%22%2Cnull%2C%22generic%22%5D%5D%5D&',
+      { headers: { 'content-type': 'application/x-www-form-urlencoded;charset=UTF-8' }, timeout: 30000 }
+    )
+    cookie = headers['set-cookie']?.[0]?.split('; ')[0] || ''
+  }
+  const requestBody = [
+    [message, 0, null, null, null, null, 0], ['en-US'],
+    resumeArray || ['', '', '', null, null, null, null, null, null, ''],
+    null, null, null, [1], 1, null, null, 1, 0, null, null, null, null, null, [[0]], 1, null, null, null, null, null,
+    ['', '', savedInstruction, null, null, null, null, null, 0, null, 1, null, null, null, []],
+    null, null, 1, null, null, null, null, null, null, null,
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20], 1, null, null, null, null, [1]
+  ]
+  const { data } = await axios.post(
+    'https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl=boq_assistant-bard-web-server_20250729.06_p0&f.sid=4206607810970164620&hl=en-US&_reqid=2813378&rt=c',
+    new URLSearchParams({ 'f.req': JSON.stringify([null, JSON.stringify(requestBody)]) }).toString(),
+    {
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
+        'x-goog-ext-525001261-jspb': '[1,null,null,null,"9ec249fc9ad08861",null,null,null,[4]]',
+        cookie
+      },
+      timeout: 60000
+    }
+  )
+  let parse1 = null
+  for (const item of Array.from(data.matchAll(/^\d+\n(.+?)\n/gm)).reverse()) {
+    if (!item?.[1]) continue
+    try {
+      const cand = JSON.parse(item[1])?.[0]?.[2]
+      if (!cand) continue
+      const parsed = JSON.parse(cand)
+      if (parsed?.[4]?.[0]?.[1]?.[0]) { parse1 = parsed; break }
+    } catch {}
+  }
+  if (!parse1) throw new Error('فشل تحليل رد Gemini')
+  return {
+    text: parse1[4][0][1][0].replace(/\*\*(.+?)\*\*/g, '*$1*'),
+    sessionId: Buffer.from(JSON.stringify({
+      resumeArray: [...parse1[1], parse1[4][0][0]], cookie, instruction: savedInstruction
+    })).toString('base64')
+  }
+}
+
+// Gemini أولًا (بجلسة لكل شات = ذاكرة حقيقية) وبعدين GPTFree احتياطي
+const gSess = new Map()   // chat -> { id, n }
+async function askAI(chat, cat, h, userText) {
+  const s = gSess.get(chat) || { id: null, n: 0 }
+  const tries = s.id ? [s.id, null] : [null]
+  for (const sid of tries) {
+    try {
+      const r = await gemini({
+        message: `${userText}\n\n(رد بـ JSON فقط)`,
+        instruction: buildSystem(cat.text),
+        sessionId: sid
+      })
+      if (r.text?.trim()) {
+        const n = (sid ? s.n : 0) + 1
+        gSess.set(chat, n >= 15 ? { id: null, n: 0 } : { id: r.sessionId, n })
+        return r.text
+      }
+    } catch (e) { console.error('[AI] gemini:', e?.message || e) }
+  }
+  gSess.delete(chat)
+  return await askGPTFree(buildPrompt(cat.text, h, userText))
+}
+
 // ───────── إعدادات الأوامر ─────────
 // أوامر مش عايزها تتنفذ من الـ AI أبدًا
 const BLOCK = new Set(['$', '>', '=>', 'بانشات', 'جلسة', 'eval', 'exec', 'restart', 'ريستارت', 'ai', 'جبتي', 'شات', 'ذكاء', 'aistatus'])
@@ -145,8 +225,7 @@ function buildCatalog(isOwner) {
 }
 
 // ───────── البرومبت ─────────
-function buildPrompt(catalog, h, userText) {
-  const hist = h.map(x => `${x.role === 'user' ? 'المستخدم' : BOT_NAME}: ${x.content}`).join('\n')
+function buildSystem(catalog) {
   return `أنت «${BOT_NAME}»، بوت واتساب مصري خفيف الدم بتتكلم بالعامية المصرية وردودك قصيرة (جملتين تلاتة بالكتير).
 عندك أوامر جاهزة في البوت (القائمة تحت). مهمتك تفهم المعنى مش الكلمة بس، وتختار أنسب أمر:
 - لو المستخدم طلب حاجة أمر بينفذها (أغنية، صوت، فيديو، تحميل، تطبيق أو لعبة، مواعيد صلاة، ستيكر، صورة، لعبة، معلومات...) اختار الأمر المناسب من القائمة بحسب وصفه واستخرج الباراميتر فقط (زي اسم الأغنية أو التطبيق) من غير كلمات الطلب زي "هاتلي" و"نزلي" و"عايز".
@@ -160,7 +239,13 @@ function buildPrompt(catalog, h, userText) {
 {"action":"command","command":"اسم الأمر","args":"الباراميتر أو فاضي","reply":"جملة قصيرة اختيارية قبل التنفيذ"}
 
 الأوامر المتاحة:
-${catalog}
+${catalog}`
+}
+
+// للـ GPTFree (رسالة واحدة بس): التعليمات + المحادثة + الرسالة
+function buildPrompt(catalog, h, userText) {
+  const hist = h.map(x => `${x.role === 'user' ? 'المستخدم' : BOT_NAME}: ${x.content}`).join('\n')
+  return `${buildSystem(catalog)}
 
 ${hist ? `المحادثة السابقة:\n${hist}\n\n` : ''}رسالة المستخدم الجديدة:
 ${userText}
@@ -228,7 +313,7 @@ async function process_(conn, m, isOwner) {
   if (m.quoted?.text) userText += `\n(رد على رسالة: ${String(m.quoted.text).slice(0, 200)})`
 
   try { await conn.sendPresenceUpdate('composing', chat) } catch {}
-  const raw = await askGPTFree(buildPrompt(cat.text, h, userText))
+  const raw = await askAI(chat, cat, h, userText)
   const out = parseAI(raw)
 
   let remember = ''
@@ -276,7 +361,7 @@ export async function before(m, { conn }) {
       const on = /فتح|on/i.test(t[1])
       DB.chats[m.chat] = { ...(DB.chats[m.chat] || { mode: 'all' }), on }
       save()
-      if (!on) history.delete(m.chat)
+      if (!on) { history.delete(m.chat); gSess.delete(m.chat) }
       return conn.sendMessage(m.chat, { text: on ? '✅ الـ AI اتفتح هنا 🤖' : '🔒 الـ AI اتقفل.' }, { quoted: m })
     }
 
