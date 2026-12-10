@@ -42,22 +42,32 @@ async function downloadImage(found, conn) {
 }
 
 // ─── Catbox (دائم) ─────────────────────────────────────────────────
-async function uploadCatbox(buf, filename) {
+async function catboxOnce(buf, filename, ua) {
   const form = new FormData()
   form.append('reqtype', 'fileupload')
+  form.append('userhash', '')
   form.append('fileToUpload', buf, { filename, contentType: 'image/jpeg' })
 
   const r = await axios.post('https://catbox.moe/user/api.php', form, {
-    headers: { ...form.getHeaders(), 'User-Agent': UA },
+    headers: { ...form.getHeaders(), 'User-Agent': ua, Accept: '*/*' },
     timeout: 60000,
     maxBodyLength: Infinity,
-    responseType: 'text',
-    transformResponse: [d => d],
+    maxContentLength: Infinity,
+    responseType: 'arraybuffer',
     validateStatus: () => true
   })
-  const url = String(r.data || '').trim()
-  if (r.status !== 200 || !/^https?:\/\//i.test(url)) throw new Error(`catbox: ${r.status} ${url.slice(0, 80)}`)
-  return url
+  const body = Buffer.from(r.data || '').toString('utf8').trim()
+  console.log('[IBB:catbox]', 'status=' + r.status, 'type=' + r.headers?.['content-type'], 'len=' + body.length, 'body=' + body.slice(0, 120).replace(/\s+/g, ' '))
+  if (r.status === 200 && /^https?:\/\/\S+$/i.test(body)) return body
+  throw new Error(`catbox: HTTP ${r.status} ${body.slice(0, 80) || '(رد فاضي)'}`)
+}
+
+async function uploadCatbox(buf, filename) {
+  let last
+  for (const ua of ['curl/8.5.0', UA]) {
+    try { return await catboxOnce(buf, filename, ua) } catch (e) { last = e }
+  }
+  throw last
 }
 
 // ─── ImgBB عبر الـ API الرسمي (بدون expiration = بدون حذف تلقائي) ───
