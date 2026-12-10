@@ -28,17 +28,37 @@ function findImageMessage(m) {
 }
 
 async function downloadImage(found, conn) {
+  const results = []
+
   if (typeof found.download === 'function') {
-    try {
-      const b = await found.download()
-      if (b?.length) return b
-    } catch {}
+    try { const b = await found.download(); if (b?.length) results.push({ via: 'download()', b }) } catch (e) { console.error('[IBB] download():', e.message) }
   }
-  const fakeWAMsg = { key: found.key, message: found.message || { imageMessage: found.msg || found } }
-  return await downloadMediaMessage(fakeWAMsg, 'buffer', {}, {
-    logger: { info: () => {}, error: console.error, warn: () => {} },
-    reuploadRequest: conn.updateMediaMessage?.bind(conn)
-  })
+
+  // لو الأولى فشلت أو طلعت صغيرة (ممكن تكون thumbnail) نجرب الطريقة التانية
+  if (!results.length || results[0].b.length < 30 * 1024) {
+    try {
+      const fakeWAMsg = { key: found.key, message: found.message || { imageMessage: found.msg || found } }
+      const b = await downloadMediaMessage(fakeWAMsg, 'buffer', {}, {
+        logger: { info: () => {}, error: console.error, warn: () => {} },
+        reuploadRequest: conn.updateMediaMessage?.bind(conn)
+      })
+      if (b?.length) results.push({ via: 'downloadMediaMessage', b })
+    } catch (e) { console.error('[IBB] downloadMediaMessage:', e.message) }
+  }
+
+  if (!results.length) return null
+  results.sort((a, b) => b.b.length - a.b.length)
+  console.log('[IBB] تحميل:', results.map(r => `${r.via}=${r.b.length}B`).join(' | '))
+  return results[0].b
+}
+
+// نتأكد إنها صورة سليمة ونحوّلها JPEG حقيقي (بيحل الصور البيضاء/الفاسدة/الشفافة)
+async function normalizeImage(buf) {
+  const sharp = (await import('sharp')).default
+  const meta = await sharp(buf).metadata()
+  if (!meta.width || !meta.height) throw new Error('الملف اللي اتحمّل مش صورة سليمة')
+  const out = await sharp(buf).rotate().flatten({ background: '#ffffff' }).jpeg({ quality: 95 }).toBuffer()
+  return { out, meta }
 }
 
 // ─── Catbox (دائم) ─────────────────────────────────────────────────
@@ -98,13 +118,24 @@ let handler = async (m, { conn, usedPrefix, command }) => {
     const buf = await downloadImage(found, conn)
     if (!buf || !buf.length) throw new Error('فشل تنزيل الصورة من واتساب')
 
+    let meta
+    let upBuf = buf
+    try {
+      const n = await normalizeImage(buf)
+      upBuf = n.out
+      meta = n.meta
+    } catch (e) {
+      console.error('[IBB:normalize]', e.message)
+      throw new Error('الصورة اللي اتحمّلت من واتساب مش سليمة (' + buf.length + ' بايت). جرّب ترد على الصورة الأصلية مش على نسخة معاد توجيهها')
+    }
+
     const name = `img_${Date.now()}.jpg`
     const errors = []
     let catboxUrl = null
     let imgbb = null
 
-    try { catboxUrl = await uploadCatbox(buf, name) } catch (e) { errors.push(e.message); console.error('[IBB:catbox]', e.message) }
-    try { imgbb = await uploadImgbb(buf, name) } catch (e) { errors.push(e.message); console.error('[IBB:imgbb]', e.message) }
+    try { catboxUrl = await uploadCatbox(upBuf, name) } catch (e) { errors.push(e.message); console.error('[IBB:catbox]', e.message) }
+    try { imgbb = await uploadImgbb(upBuf, name) } catch (e) { errors.push(e.message); console.error('[IBB:imgbb]', e.message) }
 
     if (!catboxUrl && !imgbb) throw new Error(errors.join(' | ') || 'فشل الرفع')
 
@@ -114,6 +145,7 @@ let handler = async (m, { conn, usedPrefix, command }) => {
       text += `\n🔗 *ImgBB:*\n${imgbb.url}\n`
       if (imgbb.del) text += `🗑️ *رابط الحذف:*\n${imgbb.del}\n`
     }
+    text += `\n📐 ${meta.width}×${meta.height} (${meta.format}) | 💾 ${(upBuf.length / 1024).toFixed(0)} KB`
     text += '\n⛩️ SUKUNA BOT ⛩️'
 
     await conn.sendMessage(m.chat, { text }, { quoted: m })
