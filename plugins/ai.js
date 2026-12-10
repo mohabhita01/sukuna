@@ -197,6 +197,19 @@ function cmdNames(p) {
     const src = c.source
     let mt = src.match(/^\^?\(?(?:\?:)?([\w؀-ۿ|_-]+)\)?\$?$/)
     if (mt) return { names: mt[1].split('|').filter(Boolean), loose: false }
+    // الطريقة العامة: نطلّع كل الكلمات من الـ regex ونجرّب كل واحدة عليه فعليًا
+    {
+      const re = new RegExp(src, c.flags.replace(/[gy]/g, ''))
+      const prep = src.replace(/\\([.\-_])/g, '$1').replace(/\\[sSdDwWbB]/g, ' ')
+      const toks = [...new Set(prep.match(/[\w؀-ۿ][\w؀-ۿ._-]*/g) || [])]
+      const names = []; let loose = false
+      for (const t of toks) {
+        if (names.length >= 8) break
+        if (re.test(t)) names.push(t)
+        else if (re.test(t + ' x') || re.test(t + '_x') || re.test(t + 'x')) { names.push(t); loose = true }
+      }
+      if (names.length) return { names, loose }
+    }
     mt = src.match(/^\^?\((?:\?:)?([\w؀-ۿ|_-]+)\)/)          // (اسم|اسم2)...
     if (mt) return { names: mt[1].split('|').filter(Boolean), loose: true }
     mt = src.match(/^\^?(?:\(\?:)?([\w؀-ۿ_-]+)/)             // اركب[_ ]?.+
@@ -237,6 +250,7 @@ function buildSystem(catalog) {
 - لو المستخدم طلب حاجة أمر بينفذها (أغنية، صوت، فيديو، تحميل، تطبيق أو لعبة، مواعيد صلاة، ستيكر، صورة، لعبة، معلومات...) اختار الأمر المناسب من القائمة بحسب وصفه واستخرج الباراميتر فقط (زي اسم الأغنية أو التطبيق) من غير كلمات الطلب زي "هاتلي" و"نزلي" و"عايز".
 - اسم الأمر لازم يكون منسوخ بالظبط من القائمة (الاسم الأول أو أي اسم بديل).
 - لو المستخدم كتب اسم أمر بنفسه (حتى بشرطة سفلية زي اركب_دوما أو "اركب دوما") نفّذه فورًا: الاسم الأساسي في command وباقي الكلام في args. الأوامر اللي مكتوب قدامها "يقبل باراميتر" بتاخد اسم أو كلمة بعد اسمها.
+- ممنوع تقول "حاضر" أو "تمام" أو "أبشر" كأنك هتنفذ من غير ما ترد بـ action=command. أي تنفيذ لازم يكون بـ command، والدردشة بس هي اللي بـ chat.
 - ممنوع تقول إن أمر مش موجود قبل ما تراجع القائمة كلها بالمعنى، ومتتهمش المستخدم إنه بيألف.
 - لو الأمر محتاج باراميتر والمستخدم مقالوش، اسأله عليه بـ chat.
 - لو سأل "بتعمل إيه" أو "إيه أوامرك" لخّص له أهم الحاجات اللي بتعملها من القائمة في سطرين بـ chat.
@@ -331,6 +345,7 @@ async function process_(conn, m, isOwner) {
   try { await conn.sendPresenceUpdate('composing', chat) } catch {}
   const raw = await askAI(chat, cat, h, userText)
   const out = parseAI(raw)
+  console.log('[AI] raw:', String(raw).replace(/\s+/g, ' ').slice(0, 300))
 
   let remember = ''
   if (out.action === 'command' && out.command) {
@@ -339,6 +354,7 @@ async function process_(conn, m, isOwner) {
     if (canon) {
       if (out.reply) await conn.sendMessage(chat, { text: String(out.reply) }, { quoted: m })
       const args = [rc.extra, String(out.args || '').trim()].filter(Boolean).join(' ')
+      console.log('[AI] fire:', `${PREFIX}${canon}${args ? ' ' + args : ''}`)
       fire(conn, m, `${PREFIX}${canon}${args ? ' ' + args : ''}`)
       remember = `${out.reply ? out.reply + ' ' : ''}[نفّذت ${PREFIX}${canon}${args ? ' ' + args : ''}]`
     } else {
