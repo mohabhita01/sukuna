@@ -146,6 +146,8 @@ if (globalThis.__adhanTimer) clearInterval(globalThis.__adhanTimer)
 globalThis.__adhanTimer = setInterval(tick, 20 * 1000)
 
 /* ───── الأمر ───── */
+const CMD = '.تذكير-صلاه'
+
 const handler = async (m, { conn, args, isAdmin, isOwner }) => {
   const allowed = m.fromMe || isOwner || isAdmin
   if (!m.isGroup) return conn.sendMessage(m.chat, { text: '📍 الأمر ده بيتكتب جوه الجروب.' }, { quoted: m })
@@ -157,12 +159,12 @@ const handler = async (m, { conn, args, isAdmin, isOwner }) => {
 
   if (/^(تفعيل|شغل|on)$/i.test(action)) {
     if (!on) saveGroups([...new Set([...groups, m.chat])])
-    return conn.sendMessage(m.chat, { text: '✅ تم تفعيل تنبيه مواعيد الصلاة (بتوقيت القاهرة) في الجروب ده.' }, { quoted: m })
+    return conn.sendMessage(m.chat, { text: '✅ تم تفعيل تذكير مواعيد الصلاة (بتوقيت القاهرة) في الجروب ده.' }, { quoted: m })
   }
 
   if (/^(ايقاف|إيقاف|وقف|off)$/i.test(action)) {
     saveGroups(groups.filter(g => g !== m.chat))
-    return conn.sendMessage(m.chat, { text: '🔕 تم إيقاف تنبيه الصلاة في الجروب ده.' }, { quoted: m })
+    return conn.sendMessage(m.chat, { text: '🔕 تم إيقاف تذكير الصلاة في الجروب ده.' }, { quoted: m })
   }
 
   if (/^(تجربة|تجربه|test)$/i.test(action)) {
@@ -170,7 +172,7 @@ const handler = async (m, { conn, args, isAdmin, isOwner }) => {
   }
 
   return conn.sendMessage(m.chat, {
-    text: `🕌 *تنبيه الصلاة* — الحالة: ${on ? '✅ شغال' : '🔕 واقف'}\n\n⟢ .اذان تفعيل\n⟢ .اذان ايقاف\n⟢ .اذان تجربة`
+    text: `🕌 *تذكير الصلاة* — الحالة: ${on ? '✅ شغال' : '🔕 واقف'}\n\n⟢ ${CMD} تفعيل\n⟢ ${CMD} ايقاف\n⟢ ${CMD} تجربة`
   }, { quoted: m })
 }
 
@@ -180,8 +182,8 @@ handler.before = async function (m, { conn }) {
   return false
 }
 
-handler.command = /^(اذان|الاذان|أذان|الأذان)$/i
+handler.command = /^(تذكير-صلاه|تذكير-صلاة)$/i
 handler.tags = ['group']
-handler.help = ['اذان']
+handler.help = ['تذكير-صلاه']
 
 export default handler
