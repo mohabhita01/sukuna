@@ -52,13 +52,13 @@ let handler = async (m, { conn, text }) => {
     const r = await check(conn, n)
     if (r.error) out.push(`⚠️ +${r.num} — ${r.error}`)
     else if (!r.exists) out.push(`❌ +${r.num} — مش موجود على واتساب (متبند أو مش مسجل أصلًا)`)
-    else out.push(`✅ +${r.num} — شغال${r.about ? `\n   📝 ${String(r.about).slice(0, 60)}` : ''}${r.hasPic ? '\n   🖼️ عنده صورة' : ''}`)
+    else out.push(`✅ +${r.num} — مسجل على واتساب${r.about ? `\n   📝 ${String(r.about).slice(0, 60)}` : ''}${r.hasPic ? '\n   🖼️ عنده صورة' : ''}`)
     if (nums.length > 1) await sleep(1200)
   }
 
   const note = out.some(l => l.startsWith('❌'))
-    ? '\n\n💡 واتساب مبيفرّقش بين "متبند" و"مش مسجل". لو الرقم كان شغال قبل كده يبقى غالبًا متبند.'
-    : ''
+    ? '\n\n💡 ❌ = متبند أو مش مسجل أصلًا (واتساب مبيفرّقش).\n⚠️ ✅ مش دليل إن الرقم مش متبند: الحساب المتبند ممكن يفضل ظاهر كمسجل.'
+    : '\n\n⚠️ ✅ معناها "مسجل" بس، مش إنه مش متبند. الحساب المتبند ممكن يفضل ظاهر كمسجل.'
   await conn.sendMessage(m.chat, { text: '🔎 *فحص الأرقام*\n\n' + out.join('\n') + note }, { quoted: m })
 }
 
