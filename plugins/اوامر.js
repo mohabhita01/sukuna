@@ -1,40 +1,165 @@
 // plugins/menu.js
+import axios from 'axios'
+import { sendButtons, btn } from '../lib/buttons.js'
+
+/* ═══════════════════════════════════════
+   𝑺𝑼𝑲𝑼𝑵𝑨 MENU (أزرار بالشكل الجديد)
+═══════════════════════════════════════ */
+
+const FOOTER = '⛩️ SUKUNA BOT ⛩️'
+const CHANNEL = 'https://whatsapp.com/channel/0029VbBilcVAO7RNV5OlOI0j'
+
+// حط هنا رابط صورة (jpg/png) للبانر اللي يظهر فوق القائمة، مثلاً من catbox
+// (الفيديو mp4 مينفعش يتحط هنا). لو سبته فاضي القائمة هتظهر من غير صورة.
+const MENU_IMAGE = ''
 
 function clockString(ms) {
-  let h = Math.floor(ms / 3600000);
-  let m = Math.floor((ms % 3600000) / 60000);
-  let s = Math.floor((ms % 60000) / 1000);
-  return [h, m, s].map(v => v.toString().padStart(2, '0')).join(':');
+  let h = Math.floor(ms / 3600000)
+  let m = Math.floor((ms % 3600000) / 60000)
+  let s = Math.floor((ms % 60000) / 1000)
+  return [h, m, s].map(v => v.toString().padStart(2, '0')).join(':')
 }
 
-import { sendButtons, btn } from '../lib/buttons.js';
+/* ───────────── الأقسام (القائمة المنسدلة القديمة) ───────────── */
+const sections = [
+  {
+    title: '👿 مَمَالِكُ سُوكُونَا',
+    rows: [
+      { header: '🎮 الألعاب',          title: '「 مَيْدَانُ الصِّرَاع 」',         id: '.ق1'  },
+      { header: '⚽ الكورة',          title: '「 آلَکْوٌرةّ مًعٌ سِوٌکْوٌنِآ 」',   id: '.ق21' },
+      { header: '⚙️ المشرفين',         title: '「 أَدَوَاتُ الحُكَّام 」',        id: '.ق2'  },
+      { header: '🛡️ الحماية',         title: '「 دِرْعُ المَمْلَكَة 」',          id: '.ق15' },
+      { header: '🧰 الأدوات',          title: '「 تَرْسَانَةُ القُوَّة 」',       id: '.ق3'  },
+      { header: '🔧 الأدوات المتقدمة', title: '「 أَسْلِحَةٌ مُتَقَدِّمَة 」',     id: '.ق16' },
+      { header: '⬇️ التحميل',          title: '「 نَهْبُ الملفات 」',             id: '.ق4'  },
+      { header: '💰 الاقتصاد',         title: '「 خَزِينَةُ اللَّعَنَات 」',      id: '.ق5'  },
+      { header: '🏷️ الألقاب',         title: '「 أَلْقَابُ المَمْلَكَة 」',       id: '.ق10' }
+    ]
+  },
+  {
+    title: '🌑 عَوَالِمُ الظَّلَام',
+    rows: [
+      { header: '🤖 الذكاء الاصطناعي', title: '「 عَقْلُ الشَّيطَان 」',         id: '.ق6'  },
+      { header: '🖼️ الصور',           title: '「 عَيْنُ المَلِك 」',             id: '.ق11' },
+      { header: '🔤 الزخارف',          title: '「 نُقُوشُ الجَحِيم 」',           id: '.ق9'  },
+      { header: '🧷 الملصقات والصوتيات', title: '「 صَدَى اللَّعْنَة 」',          id: '.ق17' },
+      { header: '😈 التسلية',          title: '「 مَلاهِي الجَحِيم 」',           id: '.ق7'  },
+      { header: '🎉 التسلية ٢',        title: '「 مَلاهِي إِضَافِيَّة 」',         id: '.ق19' },
+      { header: '🎌 الأنمي والمانجا',  title: '「 عَالَمُ الأَنْمِي 」',           id: '.ق14' }
+    ]
+  },
+  {
+    title: '🕌 النُّورُ وَالأَسْرَار',
+    rows: [
+      { header: '🕌 الدين',            title: '「 النُّور وَسْط الظَّلام 」',     id: '.ق8'  },
+      { header: '🤲 الادعية',         title: 'ادعي الي ربك',                    id: '.ق20' },
+      { header: '🤖 البوتات الفرعية',  title: '「 جُنُودُ سُوكُونَا 」',           id: '.ق22' },
+      { header: '👿 المطور',          title: '「 صَانِعُ اللَّعْنَة 」',         id: '.ق12' },
+      { header: '📋 كل الأوامر',      title: '「 سِجِلُّ القُوَّة كَامِلاً 」',   id: '.كل_الاوامر' }
+    ]
+  }
+]
 
-const ownerNumbers = ['201016855501', '201036547166'];
+/* ───────────── إرسال الرسالة بالأزرار الجديدة ───────────── */
+async function getGenerator() {
+  for (const name of ['angularsockets', '@whiskeysockets/baileys']) {
+    try {
+      const mod = await import(name)
+      const fn = mod.generateWAMessageFromContent ?? mod.default?.generateWAMessageFromContent
+      if (fn) return fn
+    } catch {}
+  }
+  throw new Error('generateWAMessageFromContent مش موجودة')
+}
 
-const handler = async (m, ctx) => {
-  const { conn } = ctx;
+async function loadThumb(url) {
+  if (!url) return null
+  const r = await axios.get(url, { responseType: 'arraybuffer', timeout: 25000, maxContentLength: 15 * 1024 * 1024 })
+  let buf = Buffer.from(r.data)
   try {
-    let rtotalreg = Object.keys(global.db.data.users || {}).length;
-    let now = new Date();
-    let week = now.toLocaleDateString('ar-TN', { weekday: 'long' });
-    let time = now.toLocaleDateString('ar-TN', { year: 'numeric', month: 'long', day: 'numeric' });
-    let uptime = clockString(process.uptime() * 1000);
+    const sharp = (await import('sharp')).default
+    buf = await sharp(buf).resize(600, 300, { fit: 'cover', position: 'center' }).jpeg({ quality: 80 }).toBuffer()
+  } catch (e) { console.log('[menu] sharp:', e?.message) }
+  return buf
+}
 
-    let user = global.db.data.users[m.sender] || {};
-    let level = user.level || user.exp || user.xp || 0;
-    let role  = user.role  || user.rank        || "بَشَرٌ تَافِه";
-    let mentionId = m.sender;
+let thumbCache = null
 
-    await conn.sendMessage(m.chat, { react: { text: '🩸', key: m.key } });
+async function sendNewButtons(conn, jid, { text, buttons, mentions = [], quoted }) {
+  const generateWAMessageFromContent = await getGenerator()
+
+  if (MENU_IMAGE && !thumbCache) {
+    try { thumbCache = await loadThumb(MENU_IMAGE) } catch (e) { console.log('[menu] تحميل الصورة فشل:', e?.message) }
+  }
+  const jpegThumbnail = thumbCache || undefined
+
+  const build = opts => generateWAMessageFromContent(jid, {
+    buttonsMessage: {
+      contentText: text,
+      footerText: FOOTER,
+      headerType: 6,
+      locationMessage: { degreesLatitude: 0, degreesLongitude: 0, name: '', address: '', jpegThumbnail },
+      viewOnce: true,
+      contextInfo: mentions.length ? { mentionedJid: mentions } : {},
+      buttons: buttons.map(b => ({ buttonId: String(b.id), buttonText: { displayText: b.text }, type: 1 }))
+    }
+  }, { userJid: conn.user?.id || conn.user?.jid, ...opts })
+
+  const biz = {
+    tag: 'biz', attrs: {},
+    content: [{ tag: 'interactive', attrs: { type: 'native_flow', v: '1' }, content: [{ tag: 'native_flow', attrs: { v: '9', name: 'mixed' } }] }]
+  }
+  const relay = async msg => {
+    await conn.relayMessage(msg.key.remoteJid || jid, msg.message, { messageId: msg.key.id, additionalNodes: [biz] })
+    return msg
+  }
+
+  try { return await relay(build({ quoted })) }
+  catch (e1) {
+    console.error('[menu] الإرسال مع quoted فشل:', e1?.message || e1)
+    return await relay(build({}))
+  }
+}
+
+/* ───────────── HANDLER ───────────── */
+const handler = async (m, ctx) => {
+  const { conn, command, usedPrefix = '.' } = ctx
+  const cmd = String(command || '').replace(/^[.!#/]/, '')
+
+  try {
+    /* زرار القناة */
+    if (cmd === 'قناة_المطور') {
+      return conn.sendMessage(m.chat, { text: `📢 *قناة المطور:*\n${CHANNEL}\n\n> ${FOOTER}` }, { quoted: m })
+    }
+
+    /* زرار الأقسام ← القائمة المنسدلة */
+    if (cmd === 'قائمة_الاقسام') {
+      return await sendButtons(conn, m.chat, {
+        text: '🩸 *اخْتَرْ قِسْمَكَ أَيُّهَا الضَّعِيف*',
+        buttons: [btn.list('🩸 الأقسام', sections)]
+      }, m)
+    }
+
+    /* القائمة الرئيسية */
+    let rtotalreg = Object.keys(global.db.data.users || {}).length
+    let now = new Date()
+    let week = now.toLocaleDateString('ar-TN', { weekday: 'long' })
+    let time = now.toLocaleDateString('ar-TN', { year: 'numeric', month: 'long', day: 'numeric' })
+    let uptime = clockString(process.uptime() * 1000)
+
+    let user = global.db.data.users[m.sender] || {}
+    let level = user.level || user.exp || user.xp || 0
+    let role = user.role || user.rank || 'بَشَرٌ تَافِه'
+    let mentionId = m.sender
+
+    await conn.sendMessage(m.chat, { react: { text: '🩸', key: m.key } })
 
     const gojoText = `
-┏━━━━━━━━━━━━━━━━━━━━━━┓
-   🔱 *S U K U N A  B O T* 🔱
-    𝒌𝒊𝒏𝒈 𝒐𝒇 𝒄𝒖𝒓𝒔𝒆𝒔 ⚡️
-┗━━━━━━━━━━━━━━━━━━━━━━┛
+🔱 *S U K U N A  B O T* 🔱
+𝒌𝒊𝒏𝒈 𝒐𝒇 𝒄𝒖𝒓𝒔𝒆𝒔 ⚡️
 
 🩸 *هَهْ…* جِئْتَ تَسْتَدْعِينِي يَا *@${mentionId.split('@')[0]}*؟
-  *أَنْتَ تَعْرِفُ ثَمَنَ هَذَا…*
+*أَنْتَ تَعْرِفُ ثَمَنَ هَذَا…*
 
 ━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -52,70 +177,46 @@ const handler = async (m, ctx) => {
 *❝ لا يُوجَدُ عَدُوٌّ لَا أَسْتَطِيعُ سَحْقَهُ…*
 *   وَلا طَلَبٌ لا يَأْتِي بِثَمَن ❞*
 ━━━━━━━━━━━━━━━━━━━━━━━
-`.trim();
 
-    const sections = [
-      {
-        title: '👿 مَمَالِكُ سُوكُونَا',
-        rows: [
-          { header: '🎮 الألعاب',          title: '「 مَيْدَانُ الصِّرَاع 」',         id: '.ق1'  },
-          { header: '⚽ الكورة',          title: '「 آلَکْوٌرةّ مًعٌ سِوٌکْوٌنِآ 」',   id: '.ق21' },
-          { header: '⚙️ المشرفين',         title: '「 أَدَوَاتُ الحُكَّام 」',        id: '.ق2'  },
-          { header: '🛡️ الحماية',         title: '「 دِرْعُ المَمْلَكَة 」',          id: '.ق15' },
-          { header: '🧰 الأدوات',          title: '「 تَرْسَانَةُ القُوَّة 」',       id: '.ق3'  },
-          { header: '🔧 الأدوات المتقدمة', title: '「 أَسْلِحَةٌ مُتَقَدِّمَة 」',     id: '.ق16' },
-          { header: '⬇️ التحميل',          title: '「 نَهْبُ الملفات 」',             id: '.ق4'  },
-          { header: '💰 الاقتصاد',         title: '「 خَزِينَةُ اللَّعَنَات 」',      id: '.ق5'  },
-          { header: '🏷️ الألقاب',         title: '「 أَلْقَابُ المَمْلَكَة 」',       id: '.ق10' }
-        ]
-      },
-      {
-        title: '🌑 عَوَالِمُ الظَّلَام',
-        rows: [
-          { header: '🤖 الذكاء الاصطناعي', title: '「 عَقْلُ الشَّيطَان 」',         id: '.ق6'  },
-          { header: '🖼️ الصور',           title: '「 عَيْنُ المَلِك 」',             id: '.ق11' },
-          { header: '🔤 الزخارف',          title: '「 نُقُوشُ الجَحِيم 」',           id: '.ق9'  },
-          { header: '🧷 الملصقات والصوتيات', title: '「 صَدَى اللَّعْنَة 」',          id: '.ق17' },
-          { header: '😈 التسلية',          title: '「 مَلاهِي الجَحِيم 」',           id: '.ق7'  },
-          { header: '🎉 التسلية ٢',        title: '「 مَلاهِي إِضَافِيَّة 」',         id: '.ق19' },
-          { header: '🎌 الأنمي والمانجا',  title: '「 عَالَمُ الأَنْمِي 」',           id: '.ق14' }
-        ]
-      },
-      {
-        title: '🕌 النُّورُ وَالأَسْرَار',
-        rows: [
-          { header: '🕌 الدين',            title: '「 النُّور وَسْط الظَّلام 」',     id: '.ق8'  },
-          { header: '🤲 الادعية',         title: 'ادعي الي ربك',                    id: '.ق20' },
-          { header: '🤖 البوتات الفرعية',  title: '「 جُنُودُ سُوكُونَا 」',           id: '.ق22' },
-          { header: '👿 المطور',          title: '「 صَانِعُ اللَّعْنَة 」',         id: '.ق12' },
-          { header: '📋 كل الأوامر',      title: '「 سِجِلُّ القُوَّة كَامِلاً 」',   id: '.كل_الاوامر' }
-        ]
-      }
-    ];
+👇 *اخْتَرْ مِنَ الأَزْرَارِ بِالأَسْفَل*`.trim()
 
-
-    await sendButtons(conn, m.chat, {
-      text: gojoText,
-      video: { url: 'https://files.catbox.moe/2bi3iw.mp4' },
-      gif: true,
-      mentions: [mentionId],
-      buttons: [
-        btn.list('🩸 اخْتَرْ قِسْمَكَ أَيُّهَا الضَّعِيف', sections),
-        btn.url('🩸 مَمْلَكَةُ المُطَوِّر', 'https://whatsapp.com/channel/0029VbBilcVAO7RNV5OlOI0j'),
-        btn.reply('☠️ تَحَدَّثْ إِلَى الصَّانِع', '.تواصل')
-      ]
-    }, m);
+    try {
+      await sendNewButtons(conn, m.chat, {
+        text: gojoText,
+        mentions: [mentionId],
+        quoted: m,
+        buttons: [
+          { id: `${usedPrefix}قائمة_الاقسام`, text: '🗂️ الأقسام' },
+          { id: `${usedPrefix}تواصل`,        text: '👿 المطور' },
+          { id: `${usedPrefix}قناة_المطور`,   text: '📢 القناة' }
+        ]
+      })
+    } catch (e) {
+      // احتياطي: الشكل القديم لو الجديد فشل، عشان القائمة متقعش
+      console.error('[menu] الأزرار الجديدة فشلت، هرجع للقديم:', e?.stack || e)
+      await sendButtons(conn, m.chat, {
+        text: gojoText,
+        video: { url: 'https://files.catbox.moe/2bi3iw.mp4' },
+        gif: true,
+        mentions: [mentionId],
+        buttons: [
+          btn.list('🩸 اخْتَرْ قِسْمَكَ أَيُّهَا الضَّعِيف', sections),
+          btn.url('🩸 مَمْلَكَةُ المُطَوِّر', CHANNEL),
+          btn.reply('☠️ تَحَدَّثْ إِلَى الصَّانِع', '.تواصل')
+        ]
+      }, m)
+    }
 
   } catch (err) {
-    console.error('[ SUKUNA BOT ] خطأ في القائمة:', err);
+    console.error('[ SUKUNA BOT ] خطأ في القائمة:', err)
     await conn.sendMessage(m.chat, {
       text: '🩸 *حَتَّى مَلِكُ اللَّعَنَات يَوَاجِهُ عَقَبَات…*\n⚠️ حدث خطأ أثناء تحميل القائمة!'
-    }, { quoted: m });
+    }, { quoted: m })
   }
-};
+}
 
-handler.help = ['menu', 'اوامر'];
-handler.tags  = ['main'];
-handler.command = ['menu', 'اوامر', 'القائمة'];
+handler.help = ['menu', 'اوامر']
+handler.tags = ['main']
+handler.command = ['menu', 'اوامر', 'القائمة', 'قائمة_الاقسام', 'قناة_المطور']
 
-export default handler;
+export default handler
