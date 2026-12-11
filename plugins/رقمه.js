@@ -85,9 +85,23 @@ async function resolveIds(conn, m, target) {
   return { jid, lid }
 }
 
-let handler = async (m, { conn }) => {
+let handler = async (m, { conn, args }) => {
   const target = m.quoted?.sender || m.mentionedJid?.[0] || m.sender
   if (!target) return m.reply('↩️ رد على رسالة الشخص أو منشنه، واكتب .رقمه')
+
+  if ((args?.[0] || '') === 'debug') {
+    let p = null
+    try { p = (await conn.groupMetadata(m.chat)).participants.find(x => [x.id, x.jid, x.lid, x.phoneNumber].some(v => v && v === target)) } catch {}
+    const info = {
+      target, participant: p,
+      contact: (conn.contacts || conn.store?.contacts || {})[target],
+      quotedKey: m.quoted?.fakeObj?.key, myKey: m.key,
+      hasLidMapping: !!conn.signalRepository?.lidMapping, mapSize: Object.keys(MAP).length
+    }
+    let out = ''
+    try { out = JSON.stringify(info, (k, v) => typeof v === 'bigint' ? String(v) : v, 1) } catch (e) { out = String(e) }
+    return m.reply(out.slice(0, 3000))
+  }
 
   const { jid, lid } = await resolveIds(conn, m, target)
   const num = jid ? digits(jid) : ''
