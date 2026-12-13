@@ -19,13 +19,15 @@ const HOSTS = [
 ]
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
 
-const DEBUG = true         // بيكتب سبب الخطأ في رسالة الواتساب (خليه false بعد ما تتأكد إن كله شغال)
-const PAST_DAYS = 70       // بنبص كام يوم لورا عشان نجيب آخر 10 ماتشات
-const FUTURE_DAYS = 70     // وكام يوم لقدام عشان نجيب أقرب 10 ماتشات
-const CHUNK_DAYS = 14      // حجم كل طلب (طلبات صغيرة أضمن)
-const LIST_LIMIT = 10      // عدد المباريات المنتهية + عدد القادمة
-const LIST_TTL = 60_000    // كاش قايمة المباريات (دقيقة)
-const SUMMARY_TTL = 15_000 // كاش تفاصيل المباراة (15 ثانية)
+const DEBUG = true          // بيكتب سبب الخطأ في رسالة الواتساب (خليه false بعد ما تتأكد إن كله شغال)
+const PAST_DAYS = 70        // وضع النطاق: كام يوم لورا
+const FUTURE_DAYS = 70      // وضع النطاق: كام يوم لقدام
+const CHUNK_DAYS = 14       // وضع النطاق: حجم كل طلب
+const DAILY_BATCH = 10      // وضع يوم بيوم: كام يوم في الدفعة الواحدة
+const DAILY_MAX_DAYS = 90   // وضع يوم بيوم: أقصى عدد أيام نبص فيها في كل اتجاه
+const LIST_LIMIT = 10       // عدد المباريات المنتهية + عدد القادمة
+const LIST_TTL = 60_000     // كاش قايمة المباريات (دقيقة)
+const SUMMARY_TTL = 15_000  // كاش تفاصيل المباراة (15 ثانية)
 
 // لإضافة دوري جديد: ضيف سطر بـ slug بتاع ESPN
 const LEAGUES = {
@@ -61,9 +63,14 @@ function dayLabel(iso) {
 
 const cut = (s, n) => (String(s).length > n ? String(s).slice(0, n - 1) + '…' : String(s))
 
-// سبب الخطأ بشكل مختصر
+// سبب الخطأ بشكل مختصر (مع نص رد السيرفر لو موجود)
 function errReason(e) {
-  if (e?.response?.status) return `HTTP ${e.response.status}`
+  const status = e?.response?.status
+  if (status) {
+    const d = e.response.data
+    const body = (typeof d === 'string' ? d : JSON.stringify(d || '')).replace(/\s+/g, ' ').slice(0, 120)
+    return `HTTP ${status}${body ? ' ' + body : ''}`
+  }
   return e?.code || e?.message || 'خطأ غير معروف'
 }
 
@@ -80,7 +87,7 @@ async function espn(path, params) {
       return r.data
     } catch (e) {
       lastErr = e
-      console.error(`[دوريات] ${host}${path} فشل:`, errReason(e))
+      console.error(`[دوريات] ${host}${path} ${JSON.stringify(params)} فشل:`, errReason(e))
     }
   }
   throw lastErr
@@ -128,7 +135,8 @@ function normEvent(ev) {
 const isDead = e => /POSTPONED|CANCEL|ABANDON|SUSPEND|FORFEIT/i.test(e.name)
 
 /* ═══════════════ جلب مباريات الدوري ═══════════════ */
-// بنقسم الفترة لشرايح صغيرة (CHUNK_DAYS) ونجيبها بالتوازي
+
+// ── الطريقة 1: نطاقات تواريخ (شرايح صغيرة بالتوازي) ──
 function dateChunks() {
   const now = Date.now()
   const start = now - PAST_DAYS * 864e5
@@ -140,37 +148,81 @@ function dateChunks() {
   return chunks
 }
 
+async function viaRange(slug) {
+  const settled = await Promise.allSettled(dateChunks().map(async ([from, to]) => {
+    const dates = `${ymd(from)}-${ymd(to)}`
+    let data
+    try {
+      data = await espn(`/${slug}/scoreboard`, { dates, limit: 100 })
+    } catch {
+      data = await espn(`/${slug}/scoreboard`, { dates })   // نجرب من غير limit
+    }
+    return (data?.events || []).map(normEvent).filter(Boolean)
+  }))
+
+  const failed = settled.filter(s => s.status === 'rejected')
+  if (failed.length === settled.length) throw failed[0].reason
+  if (failed.length) console.log(`[دوريات] ${slug}: ${failed.length}/${settled.length} طلب فشل`)
+
+  return settled.filter(s => s.status === 'fulfilled').flatMap(s => s.value)
+}
+
+// ── الطريقة 2 (احتياطي): يوم بيوم لحد ما نلاقي كفاية ──
+async function fetchDay(slug, d) {
+  const data = await espn(`/${slug}/scoreboard`, { dates: ymd(d) })
+  return (data?.events || []).map(normEvent).filter(Boolean)
+}
+
+async function viaDaily(slug) {
+  const map = new Map()
+  const add = list => list.forEach(e => map.set(e.id, e))
+  const today = new Date()
+  const dayAt = off => new Date(today.getTime() + off * 864e5)
+
+  add(await fetchDay(slug, today))   // لو حتى النهارده فشل، الخطأ بيتعرض
+
+  for (const dir of [-1, 1]) {
+    const want = dir < 0 ? 'post' : 'pre'
+    const have = () => [...map.values()].filter(e => e.state === want && !isDead(e)).length
+
+    for (let start = 1; start <= DAILY_MAX_DAYS && have() < LIST_LIMIT; start += DAILY_BATCH) {
+      const offs = Array.from({ length: DAILY_BATCH }, (_, i) => dir * (start + i))
+      const res = await Promise.allSettled(offs.map(o => fetchDay(slug, dayAt(o))))
+      res.forEach(r => { if (r.status === 'fulfilled') add(r.value) })
+    }
+  }
+  return [...map.values()]
+}
+
 async function getFixtures(key) {
   const hit = cached('fx:' + key, LIST_TTL)
   if (hit) return hit
 
   const slug = LEAGUES[key].slug
 
-  const settled = await Promise.allSettled(dateChunks().map(([from, to]) =>
-    espn(`/${slug}/scoreboard`, { dates: `${ymd(from)}-${ymd(to)}`, limit: 100 })
-  ))
-
-  const failed = settled.filter(s => s.status === 'rejected')
-  if (failed.length === settled.length) throw failed[0].reason
-  if (failed.length) console.log(`[دوريات] ${key}: ${failed.length}/${settled.length} طلب فشل`)
-
-  const map = new Map()
-  for (const s of settled) {
-    if (s.status !== 'fulfilled') continue
-    for (const ev of s.value?.events || []) {
-      const n = normEvent(ev)
-      if (n) map.set(n.id, n)
-    }
+  let all
+  try {
+    all = await viaRange(slug)
+  } catch (e) {
+    console.log(`[دوريات] ${key}: النطاق فشل (${errReason(e)}) → بجرب يوم بيوم`)
+    all = await viaDaily(slug)
   }
 
-  const all = [...map.values()]
+  // لو النطاق رجع من غير ولا ماتش، نجرب يوم بيوم برضو
+  if (!all.length) {
+    console.log(`[دوريات] ${key}: النطاق رجع فاضي → بجرب يوم بيوم`)
+    all = await viaDaily(slug)
+  }
+
+  const map = new Map(all.map(e => [e.id, e]))
+  const list = [...map.values()]
   const byDate = (a, b) => new Date(a.date) - new Date(b.date)
 
-  const live = all.filter(e => e.state === 'in').sort(byDate)
-  const done = all.filter(e => e.state === 'post' && !isDead(e)).sort((a, b) => byDate(b, a)).slice(0, LIST_LIMIT)
-  const next = all.filter(e => e.state === 'pre' && !isDead(e)).sort(byDate).slice(0, LIST_LIMIT)
+  const live = list.filter(e => e.state === 'in').sort(byDate)
+  const done = list.filter(e => e.state === 'post' && !isDead(e)).sort((a, b) => byDate(b, a)).slice(0, LIST_LIMIT)
+  const next = list.filter(e => e.state === 'pre' && !isDead(e)).sort(byDate).slice(0, LIST_LIMIT)
 
-  console.log(`[دوريات] ${key}: ${all.length} ماتش → مباشر ${live.length} | منتهي ${done.length} | قادم ${next.length}`)
+  console.log(`[دوريات] ${key}: ${list.length} ماتش → مباشر ${live.length} | منتهي ${done.length} | قادم ${next.length}`)
   return store('fx:' + key, { live, done, next })
 }
 
