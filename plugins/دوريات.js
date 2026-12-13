@@ -13,11 +13,16 @@ import * as BL from '../lib/buttons.js'
 /* ═══════════════ الإعدادات ═══════════════ */
 const TZ = 'Africa/Cairo'
 const FOOTER = '⛩️ SUKUNA BOT ⛩️'
-const ESPN = 'https://site.api.espn.com/apis/site/v2/sports/soccer'
+const HOSTS = [
+  'https://site.api.espn.com/apis/site/v2/sports/soccer',
+  'https://site.web.api.espn.com/apis/site/v2/sports/soccer'
+]
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
 
+const DEBUG = true         // بيكتب سبب الخطأ في رسالة الواتساب (خليه false بعد ما تتأكد إن كله شغال)
 const PAST_DAYS = 70       // بنبص كام يوم لورا عشان نجيب آخر 10 ماتشات
 const FUTURE_DAYS = 70     // وكام يوم لقدام عشان نجيب أقرب 10 ماتشات
+const CHUNK_DAYS = 14      // حجم كل طلب (طلبات صغيرة أضمن)
 const LIST_LIMIT = 10      // عدد المباريات المنتهية + عدد القادمة
 const LIST_TTL = 60_000    // كاش قايمة المباريات (دقيقة)
 const SUMMARY_TTL = 15_000 // كاش تفاصيل المباراة (15 ثانية)
@@ -39,7 +44,6 @@ if (!global.leagueCache) global.leagueCache = new Map()     // key → { time, d
 if (!global.leagueLists) global.leagueLists = new Map()     // chat → [{ key, id }]
 
 /* ═══════════════ أدوات مساعدة ═══════════════ */
-const sleep = ms => new Promise(r => setTimeout(r, ms))
 const ymd = d => d.toISOString().slice(0, 10).replace(/-/g, '')
 const cairoKey = d => new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(d)
 
@@ -57,13 +61,29 @@ function dayLabel(iso) {
 
 const cut = (s, n) => (String(s).length > n ? String(s).slice(0, n - 1) + '…' : String(s))
 
+// سبب الخطأ بشكل مختصر
+function errReason(e) {
+  if (e?.response?.status) return `HTTP ${e.response.status}`
+  return e?.code || e?.message || 'خطأ غير معروف'
+}
+
+// بيجرب كل عنوان من HOSTS بالترتيب
 async function espn(path, params) {
-  const r = await axios.get(`${ESPN}${path}`, {
-    params,
-    headers: { 'User-Agent': UA, Accept: 'application/json' },
-    timeout: 25000
-  })
-  return r.data
+  let lastErr
+  for (const host of HOSTS) {
+    try {
+      const r = await axios.get(`${host}${path}`, {
+        params,
+        headers: { 'User-Agent': UA, Accept: 'application/json' },
+        timeout: 25000
+      })
+      return r.data
+    } catch (e) {
+      lastErr = e
+      console.error(`[دوريات] ${host}${path} فشل:`, errReason(e))
+    }
+  }
+  throw lastErr
 }
 
 function cached(key, ttl) {
@@ -108,27 +128,35 @@ function normEvent(ev) {
 const isDead = e => /POSTPONED|CANCEL|ABANDON|SUSPEND|FORFEIT/i.test(e.name)
 
 /* ═══════════════ جلب مباريات الدوري ═══════════════ */
+// بنقسم الفترة لشرايح صغيرة (CHUNK_DAYS) ونجيبها بالتوازي
+function dateChunks() {
+  const now = Date.now()
+  const start = now - PAST_DAYS * 864e5
+  const end = now + FUTURE_DAYS * 864e5
+  const chunks = []
+  for (let t = start; t < end; t += CHUNK_DAYS * 864e5) {
+    chunks.push([new Date(t), new Date(Math.min(t + (CHUNK_DAYS - 1) * 864e5, end))])
+  }
+  return chunks
+}
+
 async function getFixtures(key) {
   const hit = cached('fx:' + key, LIST_TTL)
   if (hit) return hit
 
   const slug = LEAGUES[key].slug
-  const now = new Date()
-  const past = [new Date(now.getTime() - PAST_DAYS * 864e5), now]
-  const future = [now, new Date(now.getTime() + FUTURE_DAYS * 864e5)]
 
-  const settled = await Promise.allSettled([past, future].map(([from, to]) =>
-    espn(`/${slug}/scoreboard`, { dates: `${ymd(from)}-${ymd(to)}`, limit: 400 })
+  const settled = await Promise.allSettled(dateChunks().map(([from, to]) =>
+    espn(`/${slug}/scoreboard`, { dates: `${ymd(from)}-${ymd(to)}`, limit: 100 })
   ))
 
-  if (settled.every(s => s.status === 'rejected')) throw settled[0].reason
+  const failed = settled.filter(s => s.status === 'rejected')
+  if (failed.length === settled.length) throw failed[0].reason
+  if (failed.length) console.log(`[دوريات] ${key}: ${failed.length}/${settled.length} طلب فشل`)
 
   const map = new Map()
   for (const s of settled) {
-    if (s.status !== 'fulfilled') {
-      console.log(`[دوريات] ${key} طلب فشل:`, s.reason?.message)
-      continue
-    }
+    if (s.status !== 'fulfilled') continue
     for (const ev of s.value?.events || []) {
       const n = normEvent(ev)
       if (n) map.set(n.id, n)
@@ -294,7 +322,7 @@ function textFinished(league, i) {
 }
 
 function textLive(league, i) {
-  const minute = /HALF|BREAK/i.test(i.name) && /HALFTIME/i.test(i.name)
+  const minute = /HALFTIME/i.test(i.name)
     ? '⏸ استراحة بين الشوطين'
     : `⏱ الدقيقة ${i.clock || i.detail || '—'}`
   return `${league.flag} *${league.name}*\n${DIV}\n🔴 *مباشر الآن* — ${minute}\n\n${scoreLine(i)}\n${DIV}\n\n${eventsText(i, { withSubs: true })}\n\n> ${FOOTER}`
@@ -365,8 +393,8 @@ async function findMatchImage(i) {
   ]
   for (const q of queries) {
     const [pin, bing] = await Promise.all([
-      pinterestUrls(q).catch(e => { console.log('[دوريات] pinterest:', e?.message); return [] }),
-      bingUrls(q).catch(e => { console.log('[دوريات] bing:', e?.message); return [] })
+      pinterestUrls(q).catch(e => { console.log('[دوريات] pinterest:', errReason(e)); return [] }),
+      bingUrls(q).catch(e => { console.log('[دوريات] bing:', errReason(e)); return [] })
     ])
     const urls = [...new Set([...pin, ...bing])]
     console.log(`[دوريات] صورة "${q}" ← ${urls.length} نتيجة`)
@@ -513,10 +541,11 @@ const handler = async (m, { conn, args = [], usedPrefix = '.', command }) => {
     if (cmd === 'دوري_مباريات') return await cmdMatches(conn, m, usedPrefix, args[0])
     if (cmd === 'ماتش_تفاصيل') return await cmdDetails(conn, m, usedPrefix, args)
   } catch (e) {
-    console.error('[دوريات]', e?.stack || e?.message || e)
+    console.error('[دوريات] خطأ:', e?.stack || e?.message || e)
     await conn.sendMessage(m.chat, { react: { text: '❌', key: m.key } }).catch(() => {})
+    const reason = DEBUG ? `\n🔧 السبب: ${errReason(e)}` : ''
     await conn.sendMessage(m.chat, {
-      text: `❌ مقدرتش أجيب البيانات دلوقتي، جرّب بعد شوية.\n\n> ${FOOTER}`
+      text: `❌ مقدرتش أجيب البيانات دلوقتي، جرّب بعد شوية.${reason}\n\n> ${FOOTER}`
     }, { quoted: m }).catch(() => {})
   }
 }
