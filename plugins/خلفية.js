@@ -5,12 +5,13 @@ import axios from 'axios'
 
 const BASE_URL = 'https://4kwallpapers.com'
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-const MAX_RESULTS = 10      // أقصى عدد خلفيات في الصفحة الواحدة
-const FALLBACK_COUNT = 5    // عدد الصور في الوضع الاحتياطي
+const MAX_RESULTS = 10      // أقصى عدد خلفيات يتجلب من الصفحة
+const SEND_COUNT = 5        // عدد الصور اللي تتبعت
+const USE_CAROUSEL = false  // خليها true لو عايز تجرب الكاروسيل (ممكن مايظهرش عندك)
 
 if (!global.wallpaperCache) global.wallpaperCache = {}
 
-/* ───────────── تحميل أدوات المكتبة ───────────── */
+/* ───────────── تحميل أدوات المكتبة (للكاروسيل بس) ───────────── */
 let _WA = null
 async function getWA() {
     if (_WA) return _WA
@@ -25,7 +26,6 @@ async function getWA() {
                     generateWAMessageFromContent: pick('generateWAMessageFromContent'),
                     prepareWAMessageMedia: pick('prepareWAMessageMedia')
                 }
-                console.log('[Wallpapers] المكتبة:', name)
                 return _WA
             }
         } catch {}
@@ -176,7 +176,33 @@ async function downloadImage(url) {
     }
 }
 
-/* ───────────── الإرسال: كاروسيل ───────────── */
+/* ───────────── الإرسال: صور عادية (مضمون) ───────────── */
+async function sendImages(conn, m, wallpapers, query, page) {
+    let sent = 0
+    for (let i = 0; i < wallpapers.length && sent < SEND_COUNT; i++) {
+        const w = wallpapers[i]
+        if (!w.buf) continue
+        try {
+            await conn.sendMessage(m.chat, {
+                image: w.buf,
+                caption: `🖼️ *${w.title}*\n📸 ${sent + 1}/${Math.min(SEND_COUNT, wallpapers.length)}\n\n⬇️ للتحميل بأعلى جودة اكتب:\n.تحميل_خلفية ${i}`
+            }, { quoted: m })
+            sent++
+        } catch (e) {
+            console.error(`[Wallpapers] إرسال صورة ${i} فشل:`, e?.message || e)
+        }
+    }
+
+    if (!sent) throw new Error('معرفتش أبعت ولا صورة')
+
+    await conn.sendMessage(m.chat, {
+        text: `📄 للصفحة التالية اكتب:\n.خلفيات ${query} ${page + 1}\n\n> ⛩️ SUKUNA BOT ⛩️`
+    }, { quoted: m })
+
+    console.log(`[Wallpapers] اتبعت ${sent} صورة`)
+}
+
+/* ───────────── الإرسال: كاروسيل (اختياري) ───────────── */
 async function sendCarousel(conn, m, wallpapers, query, page) {
     const { proto, generateWAMessageFromContent, prepareWAMessageMedia } = await getWA()
 
@@ -265,31 +291,7 @@ async function sendCarousel(conn, m, wallpapers, query, page) {
     await conn.relayMessage(m.chat, msg.message, { messageId: msg.key.id })
 }
 
-/* ───────────── الإرسال: احتياطي (صور عادية) ───────────── */
-async function sendFallback(conn, m, wallpapers, query, page) {
-    let sent = 0
-    for (let i = 0; i < wallpapers.length && sent < FALLBACK_COUNT; i++) {
-        const w = wallpapers[i]
-        if (!w.buf) continue
-        try {
-            await conn.sendMessage(m.chat, {
-                image: w.buf,
-                caption: `🖼️ *${w.title}*\n\n⬇️ للتحميل بأعلى جودة اكتب:\n.تحميل_خلفية ${i}`
-            }, { quoted: m })
-            sent++
-        } catch (e) {
-            console.error(`[Wallpapers] إرسال صورة ${i} فشل:`, e?.message || e)
-        }
-    }
-
-    if (!sent) throw new Error('معرفتش أبعت ولا صورة')
-
-    await conn.sendMessage(m.chat, {
-        text: `📄 للصفحة التالية اكتب:\n.خلفيات ${query} ${page + 1}`
-    }, { quoted: m })
-}
-
-/* ───────────── تحميل أعلى جودة (من الزرار أو الأمر) ───────────── */
+/* ───────────── تحميل أعلى جودة (من الأمر أو الزرار) ───────────── */
 export async function before(m, { conn }) {
     try {
         if (!m.text || !m.text.startsWith('.تحميل_خلفية')) return false
@@ -379,7 +381,7 @@ let handler = async (m, { conn, text }) => {
 
         await react('⏳')
 
-        // بنجيب بيانات أول MAX_RESULTS خلفية بالتوازي (أسرع من واحدة واحدة)
+        // بنجيب بيانات أول MAX_RESULTS خلفية بالتوازي
         const links = allLinks.slice(0, MAX_RESULTS)
         const infos = (await Promise.all(links.map(l => getThumbnail(l)))).filter(Boolean)
 
@@ -402,11 +404,15 @@ let handler = async (m, { conn, text }) => {
         const userId = m.sender.split('@')[0]
         global.wallpaperCache[userId] = wallpapers.map(({ title, thumb, pageUrl }) => ({ title, thumb, pageUrl }))
 
-        try {
-            await sendCarousel(conn, m, wallpapers, query, page)
-        } catch (e) {
-            console.error('[Wallpapers] الكاروسيل فشل، هبعت صور عادية:', e?.message || e)
-            await sendFallback(conn, m, wallpapers, query, page)
+        if (USE_CAROUSEL) {
+            try {
+                await sendCarousel(conn, m, wallpapers, query, page)
+            } catch (e) {
+                console.error('[Wallpapers] الكاروسيل فشل، هبعت صور عادية:', e?.message || e)
+                await sendImages(conn, m, wallpapers, query, page)
+            }
+        } else {
+            await sendImages(conn, m, wallpapers, query, page)
         }
 
         await react('✅')
