@@ -81,7 +81,7 @@ function injectMessage(msg, info) {
 
 function patch(conn) {
   if (!conn || typeof conn.sendMessage !== 'function') return false
-  if (conn.__forwardPatched) return true
+  if (conn.sendMessage.__fwd) return true   // متعمله patch بالفعل
 
   const origSend = conn.sendMessage.bind(conn)
   const origRelay = typeof conn.relayMessage === 'function' ? conn.relayMessage.bind(conn) : null
@@ -100,6 +100,7 @@ function patch(conn) {
     } catch (e) { console.error('[CHANNEL FORWARD sendMessage]', e.message) }
     return origSend(jid, content, ...rest)
   }
+  conn.sendMessage.__fwd = true
 
   /* الطبقة 2: relayMessage (كل حاجة في الآخر بتعدّي هنا) */
   if (origRelay) {
@@ -115,19 +116,29 @@ function patch(conn) {
       } catch (e) { console.error('[CHANNEL FORWARD relay]', e.message) }
       return origRelay(jid, message, opts, ...rest)
     }
+    conn.relayMessage.__fwd = true
   }
 
-  conn.__forwardPatched = true
   console.log('[CHANNEL FORWARD] تم تفعيل الـ patch (sendMessage + relayMessage)')
   return true
 }
 
-try { patch(globalThis.conn) } catch (e) { console.error('[CHANNEL FORWARD]', e.message) }
+/* بيفحص كل 3 ثواني: لو الـ conn اتغير (إعادة اتصال) بيعمله patch تاني */
+const ensure = () => {
+  try {
+    const c = globalThis.conn
+    if (c && !c.sendMessage?.__fwd) patch(c)
+  } catch (e) { console.error('[CHANNEL FORWARD]', e.message) }
+}
+
+ensure()
+if (globalThis.__fwdTimer) clearInterval(globalThis.__fwdTimer)
+globalThis.__fwdTimer = setInterval(ensure, 3000)
 
 const handler = m => m
 
 handler.before = async function (m, { conn }) {
-  try { if (conn && !conn.__forwardPatched) patch(conn) } catch (e) { console.error('[CHANNEL FORWARD]', e.message) }
+  try { if (conn && !conn.sendMessage?.__fwd) patch(conn) } catch {}
   return false
 }
 
