@@ -1,5 +1,5 @@
 // plugins/wallpapers.js
-// 🖼️ 4K Wallpapers - أمر الخلفيات (كاروسيل)
+// 🖼️ 4K Wallpapers - أمر الخلفيات (كاروسيل + ترقيم ذاتي)
 
 import axios from 'axios'
 import * as _baileys from '@whiskeysockets/baileys'
@@ -9,12 +9,14 @@ const { proto, generateWAMessageFromContent, generateWAMessageContent } = B
 
 const BASE_URL = 'https://4kwallpapers.com'
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-const MAX_RESULTS = 10      // أقصى عدد خلفيات يتجلب من الصفحة
-const SEND_COUNT = 6        // عدد الكروت / الصور اللي تتبعت
-const USE_CAROUSEL = true   // false = صور عادية دايماً
-const CARD_BUTTONS = false  // true = زرار "تحميل أعلى جودة" جوه كل كارت (جرّبه بس لو الكاروسيل شغال من غيره)
+const PER_PAGE = 6              // عدد الخلفيات في كل صفحة من صفحات البوت
+const MAX_SITE_PAGES = 8        // أقصى عدد صفحات نجيبها من الموقع للبحث الواحد
+const LINKS_TTL = 30 * 60_000   // مدة حفظ الروابط
+const USE_CAROUSEL = true       // false = صور عادية دايماً
+const CARD_BUTTONS = false      // true = زرار "تحميل أعلى جودة" جوه كل كارت
 
 if (!global.wallpaperCache) global.wallpaperCache = {}
+if (!global.wallpaperLinks) global.wallpaperLinks = new Map()
 
 /* ───────────── ترجمة الكلمة للإنجليزي ───────────── */
 async function toEnglish(text) {
@@ -33,12 +35,12 @@ async function toEnglish(text) {
     }
 }
 
-/* ───────────── البحث في الموقع ───────────── */
-async function searchWallpapers(query, page = 1) {
-    let slug = query.trim().toLowerCase().replace(/\s+/g, '-')
+/* ───────────── البحث في الموقع (صفحة واحدة من صفحات الموقع) ───────────── */
+async function fetchSitePage(query, sitePage = 1) {
+    const slug = query.trim().toLowerCase().replace(/\s+/g, '-')
 
-    const url = page > 1
-        ? `${BASE_URL}/search/?q=${slug}&page=${page}`
+    const url = sitePage > 1
+        ? `${BASE_URL}/search/?q=${slug}&page=${sitePage}`
         : `${BASE_URL}/search/?q=${slug}`
 
     const res = await axios.get(url, {
@@ -48,7 +50,7 @@ async function searchWallpapers(query, page = 1) {
     })
 
     if (res.status !== 200) {
-        console.log('[Wallpapers] البحث رجّع status', res.status)
+        console.log(`[Wallpapers] صفحة الموقع ${sitePage} رجّعت status ${res.status}`)
         return []
     }
 
@@ -59,6 +61,32 @@ async function searchWallpapers(query, page = 1) {
     const unique = [...new Set(links.map(l => l.replace(/href="|"/g, '')))]
 
     return unique.map(l => BASE_URL + l)
+}
+
+/* ───────────── نجمع روابط كفاية للصفحة المطلوبة ───────────── */
+async function getLinks(query, needCount) {
+    const key = query.trim().toLowerCase()
+    let entry = global.wallpaperLinks.get(key)
+
+    if (!entry || Date.now() - entry.time > LINKS_TTL) {
+        entry = { links: [], nextSitePage: 1, done: false, time: Date.now() }
+        global.wallpaperLinks.set(key, entry)
+    }
+
+    while (entry.links.length < needCount && !entry.done && entry.nextSitePage <= MAX_SITE_PAGES) {
+        const found = await fetchSitePage(query, entry.nextSitePage)
+        const fresh = found.filter(l => !entry.links.includes(l))
+        console.log(`[Wallpapers] صفحة الموقع ${entry.nextSitePage}: ${found.length} رابط (${fresh.length} جديد)`)
+
+        if (!fresh.length) {
+            entry.done = true   // مفيش جديد = خلصت النتايج
+            break
+        }
+        entry.links.push(...fresh)
+        entry.nextSitePage++
+    }
+
+    return entry.links
 }
 
 async function getThumbnail(wallpaperUrl) {
@@ -159,11 +187,11 @@ async function downloadImage(url) {
     }
 }
 
-/* ───────────── الإرسال: كاروسيل (نفس هيكل أمر التيك توك) ───────────── */
+/* ───────────── الإرسال: كاروسيل ───────────── */
 async function sendCarousel(conn, m, wallpapers, query, page) {
     const cards = []
 
-    for (let i = 0; i < wallpapers.length && cards.length < SEND_COUNT; i++) {
+    for (let i = 0; i < wallpapers.length; i++) {
         const w = wallpapers[i]
         if (!w.buf) continue
         try {
@@ -187,7 +215,7 @@ async function sendCarousel(conn, m, wallpapers, query, page) {
                     text: `🖼️ ${w.title.substring(0, 60)}\n\n⬇️ أعلى جودة: .تحميل_خلفية ${i}`
                 }),
                 footer: proto.Message.InteractiveMessage.Footer.fromObject({
-                    text: `⛩️ SUKUNA BOT ⛩️ • ${cards.length + 1}/${Math.min(SEND_COUNT, wallpapers.length)}`
+                    text: `⛩️ SUKUNA BOT ⛩️ • ${cards.length + 1}/${wallpapers.length}`
                 }),
                 header: proto.Message.InteractiveMessage.Header.fromObject({
                     title: w.title.substring(0, 40),
@@ -226,7 +254,7 @@ async function sendCarousel(conn, m, wallpapers, query, page) {
 /* ───────────── الإرسال: صور عادية (احتياطي) ───────────── */
 async function sendImages(conn, m, wallpapers, query, page) {
     let sent = 0
-    for (let i = 0; i < wallpapers.length && sent < SEND_COUNT; i++) {
+    for (let i = 0; i < wallpapers.length; i++) {
         const w = wallpapers[i]
         if (!w.buf) continue
         try {
@@ -314,7 +342,7 @@ let handler = async (m, { conn, text }) => {
 
     const lastPart = parts[parts.length - 1]
     if (/^\d+$/.test(lastPart) && parts.length > 1) {
-        page = parseInt(lastPart)
+        page = Math.max(1, parseInt(lastPart))
         parts.pop()
     }
 
@@ -330,17 +358,22 @@ let handler = async (m, { conn, text }) => {
         const searchQuery = await toEnglish(query)
         console.log(`[Wallpapers] بحث: "${searchQuery}" (صفحة ${page})`)
 
-        const allLinks = await searchWallpapers(searchQuery, page)
+        // الصفحة N = الروابط من (N-1)*6 لحد N*6 من كل نتايج البحث
+        const start = (page - 1) * PER_PAGE
+        const allLinks = await getLinks(searchQuery, start + PER_PAGE)
+        const links = allLinks.slice(start, start + PER_PAGE)
 
-        if (!allLinks.length) {
+        if (!links.length) {
             await react('❌')
-            return m.reply(`❌ مفيش نتايج لـ "${query}" (${searchQuery}) في الصفحة ${page}`)
+            if (page > 1 && allLinks.length) {
+                const totalPages = Math.ceil(allLinks.length / PER_PAGE)
+                return m.reply(`❌ مفيش صفحة ${page} لـ "${query}"\nآخر صفحة: ${totalPages}`)
+            }
+            return m.reply(`❌ مفيش نتايج لـ "${query}" (${searchQuery})`)
         }
 
         await react('⏳')
 
-        // بنجيب بيانات أول MAX_RESULTS خلفية بالتوازي
-        const links = allLinks.slice(0, MAX_RESULTS)
         const infos = (await Promise.all(links.map(l => getThumbnail(l)))).filter(Boolean)
 
         if (!infos.length) {
@@ -348,7 +381,6 @@ let handler = async (m, { conn, text }) => {
             return m.reply('❌ فشل جلب الخلفيات')
         }
 
-        // نزّل الصور المصغرة بنفسنا
         const wallpapers = await Promise.all(infos.map(async w => ({ ...w, buf: await fetchThumbBuffer(w.thumb) })))
         const ready = wallpapers.filter(w => w.buf)
         console.log(`[Wallpapers] ${infos.length} خلفية، ${ready.length} صورة اتحمّلت`)
