@@ -134,4 +134,199 @@ async function downloadImage(url) {
 
 export async function before(m, { conn }) {
     try {
-        if (
+        if (!m.text || !m.text.startsWith('.تحميل_خلفية')) return false
+
+        const userId = m.sender.split('@')[0]
+        const parts = m.text.trim().split(/\s+/)
+        const index = parseInt(parts[1])
+
+        if (isNaN(index)) return false
+
+        const cached = global.wallpaperCache[userId]
+        if (!cached || !cached[index]) {
+            await m.reply('❌ الخلفية مش موجودة. اكتب الأمر تاني.')
+            return true
+        }
+
+        await m.react('⏳')
+
+        const wallpaper = cached[index]
+        const highQualityUrl = await getHighestQuality(wallpaper.pageUrl)
+
+        if (!highQualityUrl) {
+            await m.react('❌')
+            return m.reply('❌ فشل جلب الجودة العالية')
+        }
+
+        const buffer = await downloadImage(highQualityUrl)
+        if (!buffer || buffer.length < 1000) {
+            await m.react('❌')
+            return m.reply('❌ فشل تحميل الصورة')
+        }
+
+        await conn.sendMessage(m.chat, {
+            document: buffer,
+            mimetype: 'image/jpeg',
+            fileName: wallpaper.title + '.jpg',
+            caption: `🖼️ *${wallpaper.title}*\n📐 جودة عالية\n💾 ${(buffer.length / 1048576).toFixed(2)} MB`
+        }, { quoted: m })
+
+        await m.react('✅')
+        return true
+    } catch (e) {
+        console.error('[Wallpaper-Download]', e)
+        return false
+    }
+}
+
+let handler = async (m, { conn, text, command }) => {
+    const react = async (emoji) => {
+        try { await conn.sendMessage(m.chat, { react: { text: emoji, key: m.key } }) } catch {}
+    }
+
+    if (!text) {
+        return m.reply(`🖼️ *أمر الخلفيات 4K*\n\n📌 *الاستخدام:*\n.خلفيات <كلمة البحث> [رقم الصفحة]\n\n💡 *أمثلة:*\n.خلفيات anime girl\n.خلفيات naruto\n.خلفيات car 2\n.خلفيات demon slayer 3\n\n🔍 البحث من موقع 4kwallpapers.com`)
+    }
+
+    const parts = text.trim().split(/\s+/)
+    let page = 1
+
+    const lastPart = parts[parts.length - 1]
+    if (/^\d+$/.test(lastPart) && parts.length > 1) {
+        page = parseInt(lastPart)
+        parts.pop()
+    }
+
+    const query = parts.join(' ')
+
+    if (!query) {
+        return m.reply('❌ اكتب كلمة البحث')
+    }
+
+    await react('🔍')
+
+    try {
+        const searchQuery = await toEnglish(query)
+        console.log(`[Wallpapers] بحث: "${searchQuery}" (صفحة ${page})`)
+
+        const wallpaperLinks = await searchWallpapers(searchQuery, page)
+
+        if (!wallpaperLinks.length) {
+            await react('❌')
+            return m.reply(`❌ مفيش نتايج لـ "${query}" (${searchQuery}) في الصفحة ${page}`)
+        }
+
+        await react('⏳')
+
+        const wallpapers = []
+        for (let i = 0; i < wallpaperLinks.length; i++) {
+            try {
+                const data = await getThumbnail(wallpaperLinks[i])
+                if (data) wallpapers.push(data)
+            } catch (e) {}
+        }
+
+        if (!wallpapers.length) {
+            await react('❌')
+            return m.reply('❌ فشل جلب الخلفيات')
+        }
+
+        const userId = m.sender.split('@')[0]
+        global.wallpaperCache[userId] = wallpapers
+
+        const cards = []
+        for (let i = 0; i < wallpapers.length; i++) {
+            try {
+                const media = await prepareWAMessageMedia(
+                    { image: { url: wallpapers[i].thumb } },
+                    { upload: conn.waUploadToServer }
+                )
+
+                const buttons = [
+                    {
+                        name: 'quick_reply',
+                        buttonParamsJson: JSON.stringify({
+                            display_text: '⬇️ تحميل أعلى جودة',
+                            id: '.تحميل_خلفية ' + i
+                        })
+                    }
+                ]
+
+                if (i === wallpapers.length - 1) {
+                    buttons.push({
+                        name: 'quick_reply',
+                        buttonParamsJson: JSON.stringify({
+                            display_text: `📄 الصفحة ${page + 1}`,
+                            id: `.خلفيات ${query} ${page + 1}`
+                        })
+                    })
+                }
+
+                cards.push({
+                    body: proto.Message.InteractiveMessage.Body.fromObject({
+                        text: `🖼️ ${wallpapers[i].title.substring(0, 60)}`
+                    }),
+                    footer: proto.Message.InteractiveMessage.Footer.fromObject({
+                        text: `📄 صفحة ${page} • ${i + 1}/${wallpapers.length}`
+                    }),
+                    header: proto.Message.InteractiveMessage.Header.fromObject({
+                        title: wallpapers[i].title.substring(0, 50),
+                        hasMediaAttachment: true,
+                        imageMessage: media.imageMessage
+                    }),
+                    nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.fromObject({
+                        buttons
+                    })
+                })
+            } catch (e) {
+                continue
+            }
+        }
+
+        if (!cards.length) {
+            await react('❌')
+            return m.reply('❌ فشل تجهيز الخلفيات')
+        }
+
+        const msg = generateWAMessageFromContent(m.chat, {
+            viewOnceMessage: {
+                message: {
+                    messageContextInfo: {
+                        deviceListMetadata: {},
+                        deviceListMetadataVersion: 2
+                    },
+                    interactiveMessage: proto.Message.InteractiveMessage.fromObject({
+                        body: proto.Message.InteractiveMessage.Body.create({
+                            text: `🔍 *نتايج البحث: ${query}*\n📄 الصفحة: ${page}\n📸 عدد الصور: ${cards.length}`
+                        }),
+                        footer: proto.Message.InteractiveMessage.Footer.create({
+                            text: '✧ 2B'
+                        }),
+                        header: proto.Message.InteractiveMessage.Header.create({
+                            hasMediaAttachment: false
+                        }),
+                        carouselMessage: proto.Message.InteractiveMessage.CarouselMessage.fromObject({
+                            cards
+                        })
+                    })
+                }
+            }
+        }, { userJid: conn.user.jid, quoted: m })
+
+        await conn.relayMessage(m.chat, msg.message, { messageId: msg.key.id })
+
+        await react('✅')
+
+    } catch (e) {
+        console.error('[Wallpapers]', e)
+        await react('❌')
+        m.reply('❌ خطأ: ' + e.message)
+    }
+}
+
+handler.command = /^(خلفيات|خلفية|wallpapers|wallpaper)$/i
+handler.tags = ['downloader']
+handler.help = ['خلفيات <بحث> [صفحة]']
+handler.before = before
+
+export default handler
