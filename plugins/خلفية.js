@@ -1,37 +1,20 @@
 // plugins/wallpapers.js
-// 🖼️ 4K Wallpapers - أمر الخلفيات
+// 🖼️ 4K Wallpapers - أمر الخلفيات (كاروسيل)
 
 import axios from 'axios'
+import * as _baileys from '@whiskeysockets/baileys'
+
+const B = _baileys.generateWAMessageFromContent ? _baileys : (_baileys.default || _baileys)
+const { proto, generateWAMessageFromContent, generateWAMessageContent } = B
 
 const BASE_URL = 'https://4kwallpapers.com'
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
 const MAX_RESULTS = 10      // أقصى عدد خلفيات يتجلب من الصفحة
-const SEND_COUNT = 5        // عدد الصور اللي تتبعت
-const USE_CAROUSEL = false  // خليها true لو عايز تجرب الكاروسيل (ممكن مايظهرش عندك)
+const SEND_COUNT = 6        // عدد الكروت / الصور اللي تتبعت
+const USE_CAROUSEL = true   // false = صور عادية دايماً
+const CARD_BUTTONS = false  // true = زرار "تحميل أعلى جودة" جوه كل كارت (جرّبه بس لو الكاروسيل شغال من غيره)
 
 if (!global.wallpaperCache) global.wallpaperCache = {}
-
-/* ───────────── تحميل أدوات المكتبة (للكاروسيل بس) ───────────── */
-let _WA = null
-async function getWA() {
-    if (_WA) return _WA
-    for (const name of ['@whiskeysockets/baileys', 'angularsockets']) {
-        try {
-            const mod = await import(name)
-            const pick = k => mod[k] ?? mod.default?.[k]
-            const proto = pick('proto')
-            if (proto) {
-                _WA = {
-                    proto,
-                    generateWAMessageFromContent: pick('generateWAMessageFromContent'),
-                    prepareWAMessageMedia: pick('prepareWAMessageMedia')
-                }
-                return _WA
-            }
-        } catch {}
-    }
-    throw new Error('مقدرتش أحمّل مكتبة الواتساب')
-}
 
 /* ───────────── ترجمة الكلمة للإنجليزي ───────────── */
 async function toEnglish(text) {
@@ -176,7 +159,71 @@ async function downloadImage(url) {
     }
 }
 
-/* ───────────── الإرسال: صور عادية (مضمون) ───────────── */
+/* ───────────── الإرسال: كاروسيل (نفس هيكل أمر التيك توك) ───────────── */
+async function sendCarousel(conn, m, wallpapers, query, page) {
+    const cards = []
+
+    for (let i = 0; i < wallpapers.length && cards.length < SEND_COUNT; i++) {
+        const w = wallpapers[i]
+        if (!w.buf) continue
+        try {
+            const mediaMsg = await generateWAMessageContent(
+                { image: w.buf },
+                { upload: conn.waUploadToServer }
+            )
+
+            const buttons = CARD_BUTTONS
+                ? [{
+                    name: 'quick_reply',
+                    buttonParamsJson: JSON.stringify({
+                        display_text: '⬇️ تحميل أعلى جودة',
+                        id: '.تحميل_خلفية ' + i
+                    })
+                }]
+                : []
+
+            cards.push({
+                body: proto.Message.InteractiveMessage.Body.fromObject({
+                    text: `🖼️ ${w.title.substring(0, 60)}\n\n⬇️ أعلى جودة: .تحميل_خلفية ${i}`
+                }),
+                footer: proto.Message.InteractiveMessage.Footer.fromObject({
+                    text: `⛩️ SUKUNA BOT ⛩️ • ${cards.length + 1}/${Math.min(SEND_COUNT, wallpapers.length)}`
+                }),
+                header: proto.Message.InteractiveMessage.Header.fromObject({
+                    title: w.title.substring(0, 40),
+                    hasMediaAttachment: true,
+                    imageMessage: mediaMsg.imageMessage
+                }),
+                nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.fromObject({ buttons })
+            })
+        } catch (e) {
+            console.error(`[Wallpapers] كارت ${i} فشل:`, e?.message || e)
+        }
+    }
+
+    if (!cards.length) throw new Error('كل الكروت فشلت')
+
+    const msg = generateWAMessageFromContent(m.chat, {
+        viewOnceMessage: {
+            message: {
+                messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 },
+                interactiveMessage: proto.Message.InteractiveMessage.fromObject({
+                    body: proto.Message.InteractiveMessage.Body.create({
+                        text: `🖼️ *نتايج: ${query}*\n${cards.length} خلفية • صفحة ${page}\n\n📄 للصفحة التالية: .خلفيات ${query} ${page + 1}`
+                    }),
+                    footer: proto.Message.InteractiveMessage.Footer.create({ text: 'SukunaBot' }),
+                    header: proto.Message.InteractiveMessage.Header.create({ hasMediaAttachment: false }),
+                    carouselMessage: proto.Message.InteractiveMessage.CarouselMessage.fromObject({ cards })
+                })
+            }
+        }
+    }, { quoted: m })
+
+    await conn.relayMessage(m.chat, msg.message, { messageId: msg.key.id })
+    console.log(`[Wallpapers] اتبعت كاروسيل (${cards.length} كارت)`)
+}
+
+/* ───────────── الإرسال: صور عادية (احتياطي) ───────────── */
 async function sendImages(conn, m, wallpapers, query, page) {
     let sent = 0
     for (let i = 0; i < wallpapers.length && sent < SEND_COUNT; i++) {
@@ -185,7 +232,7 @@ async function sendImages(conn, m, wallpapers, query, page) {
         try {
             await conn.sendMessage(m.chat, {
                 image: w.buf,
-                caption: `🖼️ *${w.title}*\n📸 ${sent + 1}/${Math.min(SEND_COUNT, wallpapers.length)}\n\n⬇️ للتحميل بأعلى جودة اكتب:\n.تحميل_خلفية ${i}`
+                caption: `🖼️ *${w.title}*\n\n⬇️ للتحميل بأعلى جودة اكتب:\n.تحميل_خلفية ${i}`
             }, { quoted: m })
             sent++
         } catch (e) {
@@ -199,96 +246,7 @@ async function sendImages(conn, m, wallpapers, query, page) {
         text: `📄 للصفحة التالية اكتب:\n.خلفيات ${query} ${page + 1}\n\n> ⛩️ SUKUNA BOT ⛩️`
     }, { quoted: m })
 
-    console.log(`[Wallpapers] اتبعت ${sent} صورة`)
-}
-
-/* ───────────── الإرسال: كاروسيل (اختياري) ───────────── */
-async function sendCarousel(conn, m, wallpapers, query, page) {
-    const { proto, generateWAMessageFromContent, prepareWAMessageMedia } = await getWA()
-
-    if (typeof conn.waUploadToServer !== 'function') {
-        throw new Error('conn.waUploadToServer مش موجودة')
-    }
-
-    const cards = []
-    for (let i = 0; i < wallpapers.length; i++) {
-        const w = wallpapers[i]
-        if (!w.buf) continue
-        try {
-            const media = await prepareWAMessageMedia(
-                { image: w.buf },
-                { upload: conn.waUploadToServer }
-            )
-
-            const buttons = [
-                {
-                    name: 'quick_reply',
-                    buttonParamsJson: JSON.stringify({
-                        display_text: '⬇️ تحميل أعلى جودة',
-                        id: '.تحميل_خلفية ' + i
-                    })
-                }
-            ]
-
-            if (i === wallpapers.length - 1) {
-                buttons.push({
-                    name: 'quick_reply',
-                    buttonParamsJson: JSON.stringify({
-                        display_text: `📄 الصفحة ${page + 1}`,
-                        id: `.خلفيات ${query} ${page + 1}`
-                    })
-                })
-            }
-
-            cards.push({
-                body: proto.Message.InteractiveMessage.Body.fromObject({
-                    text: `🖼️ ${w.title.substring(0, 60)}`
-                }),
-                footer: proto.Message.InteractiveMessage.Footer.fromObject({
-                    text: `📄 صفحة ${page} • ${i + 1}/${wallpapers.length}`
-                }),
-                header: proto.Message.InteractiveMessage.Header.fromObject({
-                    title: w.title.substring(0, 50),
-                    hasMediaAttachment: true,
-                    imageMessage: media.imageMessage
-                }),
-                nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.fromObject({
-                    buttons
-                })
-            })
-        } catch (e) {
-            console.error(`[Wallpapers] كارت ${i} فشل:`, e?.message || e)
-        }
-    }
-
-    if (!cards.length) throw new Error('كل الكروت فشلت')
-
-    const msg = generateWAMessageFromContent(m.chat, {
-        viewOnceMessage: {
-            message: {
-                messageContextInfo: {
-                    deviceListMetadata: {},
-                    deviceListMetadataVersion: 2
-                },
-                interactiveMessage: proto.Message.InteractiveMessage.fromObject({
-                    body: proto.Message.InteractiveMessage.Body.create({
-                        text: `🔍 *نتايج البحث: ${query}*\n📄 الصفحة: ${page}\n📸 عدد الصور: ${cards.length}`
-                    }),
-                    footer: proto.Message.InteractiveMessage.Footer.create({
-                        text: '⛩️ SUKUNA BOT ⛩️'
-                    }),
-                    header: proto.Message.InteractiveMessage.Header.create({
-                        hasMediaAttachment: false
-                    }),
-                    carouselMessage: proto.Message.InteractiveMessage.CarouselMessage.fromObject({
-                        cards
-                    })
-                })
-            }
-        }
-    }, { userJid: conn.user?.jid || conn.user?.id, quoted: m })
-
-    await conn.relayMessage(m.chat, msg.message, { messageId: msg.key.id })
+    console.log(`[Wallpapers] اتبعت ${sent} صورة عادية`)
 }
 
 /* ───────────── تحميل أعلى جودة (من الأمر أو الزرار) ───────────── */
