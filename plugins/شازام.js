@@ -10,7 +10,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const tmpDir = path.join(__dirname, '../tmp')
 if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, { recursive: true })
 
-const AUDD_TOKEN = process.env.AUDD_TOKEN || 'a81a44417f3da63e778d53fb2b2be665'
+const AUDD_TOKEN = process.env.AUDD_TOKEN || 'd5b4377da47bba1e31a9ef2d551daf01'
 const FFMPEG = fs.existsSync('/root/.nix-profile/bin/ffmpeg') ? '/root/.nix-profile/bin/ffmpeg' : 'ffmpeg'
 const CLIP_SECONDS = 20
 const FOOTER = '⛩️ SUKUNA BOT ⛩️'
