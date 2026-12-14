@@ -28,17 +28,19 @@ const DAILY_MAX_DAYS = 90   // وضع يوم بيوم: أقصى عدد أيام 
 const LIST_LIMIT = 10       // عدد المباريات المنتهية + عدد القادمة
 const LIST_TTL = 60_000     // كاش قايمة المباريات (دقيقة)
 const SUMMARY_TTL = 15_000  // كاش تفاصيل المباراة (15 ثانية)
+const IMAGE_TTL = 6 * 60 * 60_000   // كاش صورة المباراة (6 ساعات)
+const ALLOW_UNVERIFIED = false      // true = لو مفيش صورة متأكد منها يبعت أحسن صورة متاحة (ممكن تكون غلط)
 
-// لإضافة دوري جديد: ضيف سطر بـ slug بتاع ESPN
+// لإضافة دوري جديد: ضيف سطر بـ slug بتاع ESPN (و en = الاسم بالإنجليزي للبحث عن الصور)
 const LEAGUES = {
-  eng: { slug: 'eng.1',          name: 'الدوري الإنجليزي الممتاز', flag: '🇬🇧' },
-  esp: { slug: 'esp.1',          name: 'الدوري الإسباني',          flag: '🇪🇸' },
-  ita: { slug: 'ita.1',          name: 'الدوري الإيطالي',          flag: '🇮🇹' },
-  ger: { slug: 'ger.1',          name: 'الدوري الألماني',          flag: '🇩🇪' },
-  fra: { slug: 'fra.1',          name: 'الدوري الفرنسي',           flag: '🇫🇷' },
-  ucl: { slug: 'uefa.champions', name: 'دوري أبطال أوروبا',        flag: '🏆' },
-  egy: { slug: 'egy.1',          name: 'الدوري المصري',            flag: '🇪🇬' },
-  ksa: { slug: 'ksa.1',          name: 'الدوري السعودي',           flag: '🇸🇦' }
+  eng: { slug: 'eng.1',          name: 'الدوري الإنجليزي الممتاز', en: 'Premier League',          flag: '🇬🇧' },
+  esp: { slug: 'esp.1',          name: 'الدوري الإسباني',          en: 'LaLiga',                  flag: '🇪🇸' },
+  ita: { slug: 'ita.1',          name: 'الدوري الإيطالي',          en: 'Serie A',                 flag: '🇮🇹' },
+  ger: { slug: 'ger.1',          name: 'الدوري الألماني',          en: 'Bundesliga',              flag: '🇩🇪' },
+  fra: { slug: 'fra.1',          name: 'الدوري الفرنسي',           en: 'Ligue 1',                 flag: '🇫🇷' },
+  ucl: { slug: 'uefa.champions', name: 'دوري أبطال أوروبا',        en: 'Champions League',        flag: '🏆' },
+  egy: { slug: 'egy.1',          name: 'الدوري المصري',            en: 'Egyptian Premier League', flag: '🇪🇬' },
+  ksa: { slug: 'ksa.1',          name: 'الدوري السعودي',           en: 'Saudi Pro League',        flag: '🇸🇦' }
 }
 const KEYS = Object.keys(LEAGUES)
 
@@ -388,9 +390,11 @@ function textDead(league, i) {
   return `${league.flag} *${league.name}*\n${DIV}\n⛔ *المباراة ${/CANCEL/i.test(i.name) ? 'ملغية' : 'مؤجلة'}*\n\n${i.home.name}  ⚔️  ${i.away.name}\n\n> ${FOOTER}`
 }
 
-/* ═══════════════ صورة نتيجة المباراة (بينترست + بينج) ═══════════════ */
-async function pinterestUrls(query) {
-  const data = { options: { query, scope: 'pins', page_size: 30, no_fetch_context_on_resource: false }, context: {} }
+/* ═══════════════ صورة نتيجة المباراة (بينترست + بينج + تحقق من العنوان) ═══════════════ */
+// كل مصدر بيرجّع [{ url, text }] — text هو عنوان/وصف الصورة اللي بنتحقق منه
+
+async function pinterestCandidates(query) {
+  const data = { options: { query, scope: 'pins', page_size: 40, no_fetch_context_on_resource: false }, context: {} }
   const res = await axios.get('https://www.pinterest.com/resource/BaseSearchResource/get/', {
     params: { source_url: `/search/pins/?q=${query}`, data: JSON.stringify(data), _: Date.now() },
     headers: {
@@ -405,25 +409,84 @@ async function pinterestUrls(query) {
   })
   const results = res?.data?.resource_response?.data?.results || []
   return results
-    .map(p => p?.images?.orig?.url || p?.images?.['736x']?.url)
-    .filter(u => typeof u === 'string' && /^https?:\/\//i.test(u))
+    .map(p => ({
+      url: p?.images?.orig?.url || p?.images?.['736x']?.url,
+      text: [p?.title, p?.grid_title, p?.description, p?.seo_alt_text, p?.auto_alt_text, p?.rich_summary?.display_name].filter(Boolean).join(' ')
+    }))
+    .filter(c => typeof c.url === 'string' && /^https?:\/\//i.test(c.url))
 }
 
-async function bingUrls(query) {
+async function bingCandidates(query) {
   const res = await axios.get('https://www.bing.com/images/search', {
     params: { q: query, form: 'HDRSC2', first: 1 },
     headers: { 'User-Agent': UA, 'Accept-Language': 'en-US,en;q=0.9' },
     timeout: 20000
   })
   const html = String(res.data || '')
-  const urls = []
-  const re = /murl&quot;:&quot;(.*?)&quot;/g
+  const out = []
+
+  // كل نتيجة فيها attribute اسمه m فيه JSON (murl = رابط الصورة، t = العنوان، desc = الوصف)
+  const re = /\sm="(\{[^"]*\})"/g
   let mt
-  while ((mt = re.exec(html)) && urls.length < 15) {
-    const u = mt[1].replace(/&amp;/g, '&')
-    if (/^https?:\/\//i.test(u) && /\.(jpe?g|png|webp)(\?|$)/i.test(u)) urls.push(u)
+  while ((mt = re.exec(html)) && out.length < 40) {
+    try {
+      const j = JSON.parse(mt[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'))
+      if (j?.murl && /^https?:\/\//i.test(j.murl)) {
+        out.push({ url: j.murl, text: [j.t, j.desc, j.purl].filter(Boolean).join(' ') })
+      }
+    } catch {}
   }
-  return urls
+
+  // احتياطي لو شكل الصفحة اتغير: روابط من غير عناوين
+  if (!out.length) {
+    const re2 = /murl&quot;:&quot;(.*?)&quot;/g
+    while ((mt = re2.exec(html)) && out.length < 15) {
+      const u = mt[1].replace(/&amp;/g, '&')
+      if (/^https?:\/\//i.test(u)) out.push({ url: u, text: '' })
+    }
+  }
+  return out
+}
+
+/* ── التحقق إن الصورة للمباراة دي ── */
+const normText = s => String(s || '')
+  .toLowerCase()
+  .normalize('NFD').replace(/[̀-ͯ]/g, '')
+  .replace(/[^a-z0-9\u0600-\u06FF]+/g, ' ')
+  .trim()
+
+const NOISE = new Set(['fc', 'cf', 'ac', 'as', 'sc', 'club', 'de', 'the', 'al'])
+
+function teamInText(nt, team) {
+  const full = normText(team.name)
+  const short = normText(team.short)
+  if (full && nt.includes(full)) return true
+  if (short && nt.includes(short)) return true
+  // كل كلمات الاسم (غير التافهة) موجودة في النص
+  const tokens = full.split(' ').filter(w => w.length >= 3 && !NOISE.has(w))
+  return tokens.length > 0 && tokens.every(w => nt.includes(w))
+}
+
+function judgeCandidate(c, i, league) {
+  const nt = normText(c.text)
+  if (!nt) return { ok: false, score: 0 }
+
+  const homeIn = teamInText(nt, i.home)
+  const awayIn = teamInText(nt, i.away)
+  const scoreRe = new RegExp(`(^|\\s)${i.home.score}\\s*[-–:]?\\s*${i.away.score}(\\s|$)`)
+  const rawScore = new RegExp(`${i.home.score}\\s*[-–:]\\s*${i.away.score}`).test(c.text)
+  const scoreIn = rawScore || scoreRe.test(nt)
+
+  let score = 0
+  if (homeIn) score += 2
+  if (awayIn) score += 2
+  if (scoreIn) score += 3
+  if (/full time|\bft\b|result|final|match day|matchday/.test(nt)) score += 1
+  if (nt.includes(normText(league.en))) score += 1
+
+  // نقبل: الفريقين مع بعض، أو فريق واحد مع النتيجة نفسها
+  const ok = (homeIn && awayIn) || ((homeIn || awayIn) && scoreIn)
+  return { ok, score }
 }
 
 async function downloadImage(url) {
@@ -438,22 +501,51 @@ async function downloadImage(url) {
   return buf
 }
 
-async function findMatchImage(i) {
+async function findMatchImage(i, league) {
+  const cacheKey = `img:${i.home.id}:${i.away.id}:${i.date}`
+  const hit = cached(cacheKey, IMAGE_TTL)
+  if (hit) return hit.buf || null
+
+  const year = new Date(i.date).getUTCFullYear()
+  const sc = `${i.home.score}-${i.away.score}`
+
   const queries = [
-    `${i.home.name} ${i.home.score}-${i.away.score} ${i.away.name} full time`,
-    `${i.home.name} vs ${i.away.name} match result`
+    `${i.home.name} ${sc} ${i.away.name} ${league.en} full time`,
+    `${i.home.name} vs ${i.away.name} ${sc} ${league.en} ${year}`,
+    `${i.home.name} ${i.away.name} ${sc} final score`
   ]
+
   for (const q of queries) {
     const [pin, bing] = await Promise.all([
-      pinterestUrls(q).catch(e => { console.log('[دوريات] pinterest:', errReason(e)); return [] }),
-      bingUrls(q).catch(e => { console.log('[دوريات] bing:', errReason(e)); return [] })
+      pinterestCandidates(q).catch(e => { console.log('[دوريات] pinterest:', errReason(e)); return [] }),
+      bingCandidates(q).catch(e => { console.log('[دوريات] bing:', errReason(e)); return [] })
     ])
-    const urls = [...new Set([...pin, ...bing])]
-    console.log(`[دوريات] صورة "${q}" ← ${urls.length} نتيجة`)
-    for (const url of urls.slice(0, 6)) {
-      try { return await downloadImage(url) } catch (e) { console.log('[دوريات] تحميل صورة فشل:', e?.message) }
+
+    const seen = new Set()
+    const all = [...pin, ...bing].filter(c => !seen.has(c.url) && seen.add(c.url))
+
+    const judged = all.map(c => ({ c, ...judgeCandidate(c, i, league) }))
+    const good = judged.filter(x => x.ok).sort((a, b) => b.score - a.score)
+
+    console.log(`[دوريات] صورة "${q}" ← ${all.length} نتيجة، ${good.length} مطابقة`)
+
+    const pool = good.length
+      ? good
+      : (ALLOW_UNVERIFIED ? judged.sort((a, b) => b.score - a.score) : [])
+
+    for (const x of pool.slice(0, 6)) {
+      try {
+        const buf = await downloadImage(x.c.url)
+        console.log(`[دوريات] صورة مختارة (نقاط ${x.score}): ${x.c.text.slice(0, 80)}`)
+        store(cacheKey, { buf })
+        return buf
+      } catch (e) {
+        console.log('[دوريات] تحميل صورة فشل:', e?.message)
+      }
     }
   }
+
+  store(cacheKey, { buf: null })
   return null
 }
 
@@ -568,9 +660,9 @@ async function cmdDetails(conn, m, prefix, args) {
     await sendWithRefresh(conn, m, textLive(league, info), refreshId)
 
   } else {
-    // ماتش خلص: صورة + تفاصيل
+    // ماتش خلص: صورة (لو لقينا صورة متأكدين إنها للماتش ده) + تفاصيل
     const headline = `${league.flag} *${league.name}*\n✅ انتهت المباراة\n\n${scoreLine(info)}`
-    const image = await findMatchImage(info).catch(e => { console.log('[دوريات] الصورة فشلت:', e?.message); return null })
+    const image = await findMatchImage(info, league).catch(e => { console.log('[دوريات] الصورة فشلت:', e?.message); return null })
 
     if (image) {
       try {
