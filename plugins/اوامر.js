@@ -1,17 +1,18 @@
 // plugins/general/menu.js
-"use strict";
+// ⚠️ النسخة دي اتحولت من CommonJS (require/module.exports) لـ ESM (import/export)
+// عشان package.json عندك فيه "type": "module"، فأي ملف .js لازم يبقى ESM.
 
-const fs = require("fs");
-const path = require("path");
-const axios = require("axios");
-const { performance } = require("perf_hooks");
+import fs from 'fs';
+import path from 'path';
+import axios from 'axios';
+import { performance } from 'node:perf_hooks';
+import { fileURLToPath } from 'node:url';
+import { generateWAMessageFromContent, proto } from '@whiskeysockets/baileys';
+import { loadPlugins } from '../../handlers/loader.js';
 
-const {
-    generateWAMessageFromContent,
-    proto
-} = require("@whiskeysockets/baileys");
-
-const { loadPlugins } = require("../../handlers/loader");
+// بديل __dirname في ESM
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 /* =========================================
    ⚙️ الإعدادات
@@ -28,17 +29,22 @@ const CHANNEL_URL = "https://whatsapp.com/channel/0029Vb9SLwSDOQIbfUN08F45";
 const IMAGE_PATH = path.join(__dirname, "../../media/menu.jpg");
 const IMAGE_URL = "https://upload.satoru.click/files/177da4.jpg";
 
+// تحميل الـ prefix من ملف الكونفج (require الأصلي كان متزامن، هنا بنستخدم dynamic import)
 let PREFIX = ".";
-
-for (const p of ["../../config", "../config", "../../../config"]) {
+for (const p of ["../../config.js", "../config.js", "../../../config.js"]) {
     try {
-        PREFIX = require(p).prefix || ".";
-        break;
+        const mod = await import(p);
+        const cfg = mod.default ?? mod;
+        if (cfg?.prefix) { PREFIX = cfg.prefix; break; }
     } catch {}
 }
 
+// sharp بيتحمّل لما نحتاجه بس (lazy)، وبقى async عشان import() دايمًا async
 let sharpLib = null;
-const getSharp = () => (sharpLib ||= require("sharp"));
+async function getSharp() {
+    if (!sharpLib) sharpLib = (await import('sharp')).default;
+    return sharpLib;
+}
 
 /* =========================================
    🧰 أدوات عامة
@@ -133,7 +139,8 @@ async function getImageBuffer() {
             if (!raw?.length) throw new Error("Image is empty");
 
             try {
-                cachedImage = await getSharp()(raw)
+                const sharp = await getSharp();
+                cachedImage = await sharp(raw)
                     .rotate()
                     .resize({ width: 1080, withoutEnlargement: true })
                     .jpeg({ quality: 85 })
@@ -195,7 +202,8 @@ async function sendButtons(sock, jid, { text, footer, image, buttons, title, sub
 
     if (image?.length) {
         try {
-            thumbnail = await getSharp()(image)
+            const sharp = await getSharp();
+            thumbnail = await sharp(image)
                 .resize(300, 300, { fit: "cover", position: "center" })
                 .jpeg({ quality: 75 })
                 .toBuffer();
@@ -753,7 +761,8 @@ async function executeMenuCommand(sock, msg, command) {
     }
 
     try {
-        const handler = require("../../handlers/handler");
+        const handlerMod = await import("../../handlers/handler.js");
+        const handler = handlerMod.default ?? handlerMod;
 
         if (typeof handler.executeCommand === "function") {
             await handler.executeCommand(sock, msg, value, [], true);
@@ -800,7 +809,7 @@ const handleButton = (sock, msg, id) => handleSection(sock, msg, id);
    🚀 التصدير
 ========================================= */
 
-module.exports = {
+export default {
     command: ["menu", "الاوامر", "اوامر", "القائمة", "منيو", "help"],
     aliases: ["قائمة"],
     category: "tools",
