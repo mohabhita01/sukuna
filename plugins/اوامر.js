@@ -12,8 +12,8 @@ const BOT_NAME = '𝑺𝑼𝑲𝑼𝑵𝑨 𝑩𝑶𝑻'
 const FOOTER = '⛩️ SUKUNA BOT ⛩️'
 const CHANNEL = 'https://whatsapp.com/channel/0029VbBilcVAO7RNV5OlOI0j'
 
-// رابط صورة (jpg/png) للبانر اللي يظهر فوق القائمة. لو فاضي هتظهر من غير صورة.
-const MENU_IMAGE = 'https://files.catbox.moe/6l1lsb.jpg'
+// صورة القائمة (بتظهر بنفس مقاس ايتاشي 300x300). لو فاضي هتظهر من غير صورة.
+const MENU_IMAGE = 'https://upload.satoru.click/files/68c066.jpg'
 
 const clockString = ms => {
   const h = Math.floor(ms / 3600000)
@@ -77,7 +77,7 @@ const listSections = sections.map(s => ({
 
 /* ───────────── Baileys ───────────── */
 async function getGenerator() {
-  for (const name of ['@whiskeysockets/baileys', 'angularsockets']) {
+  for (const name of ['angularsockets', '@whiskeysockets/baileys']) {
     try {
       const mod = await import(name)
       const fn = mod.generateWAMessageFromContent ?? mod.default?.generateWAMessageFromContent
@@ -92,11 +92,12 @@ let thumbCache = null
 
 async function loadThumb(url) {
   if (!url) return null
-  const r = await axios.get(url, { responseType: 'arraybuffer', timeout: 25000, maxContentLength: 15 * 1024 * 1024 })
+  const r = await axios.get(url, { responseType: 'arraybuffer', timeout: 25000, maxContentLength: 15 * 1024 * 1024, headers: { 'User-Agent': 'Mozilla/5.0' } })
   let buf = Buffer.from(r.data)
   try {
+    // نفس مقاس ايتاشي بالظبط: 300x300 cover وجودة 75
     const sharp = (await import('sharp')).default
-    buf = await sharp(buf).resize(600, 300, { fit: 'cover', position: 'center' }).jpeg({ quality: 80 }).toBuffer()
+    buf = await sharp(buf).rotate().resize(300, 300, { fit: 'cover', position: 'center' }).jpeg({ quality: 75 }).toBuffer()
   } catch (e) { console.log('[menu] sharp:', e?.message) }
   return buf
 }
@@ -133,12 +134,7 @@ async function sendNewButtons(conn, jid, { text, buttons, mentions = [], quoted,
   const generateWAMessageFromContent = await getGenerator()
 
   if (withImage && MENU_IMAGE && !thumbCache) {
-    try {
-      thumbCache = await loadThumb(MENU_IMAGE)
-      console.log('[menu] الصورة اتحمّلت:', thumbCache?.length, 'bytes')
-    } catch (e) {
-      console.log('[menu] تحميل الصورة فشل:', e?.message)
-    }
+    try { thumbCache = await loadThumb(MENU_IMAGE) } catch (e) { console.log('[menu] تحميل الصورة فشل:', e?.message) }
   }
   const jpegThumbnail = withImage ? (thumbCache || undefined) : undefined
 
