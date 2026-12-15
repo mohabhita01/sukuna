@@ -1,396 +1,279 @@
-// plugins/menu.js
-// ⛩️ SUKUNA BOT — القائمة التفاعلية (نفس شكل قائمة ORVA)
-// الأقسام بتتولد تلقائي من البلجنز (handler.tags) وأي أمر جديد بيظهر لوحده.
-
-import fs from 'fs'
-import path from 'path'
+// plugins/اوامر.js
 import axios from 'axios'
-import { performance } from 'node:perf_hooks'
-import * as _baileys from '@whiskeysockets/baileys'
+import { sendButtons, btn } from '../lib/buttons.js'
 
-const B = _baileys.generateWAMessageFromContent ? _baileys : (_baileys.default || _baileys)
-const { generateWAMessageFromContent } = B
+/* ═══════════════════════════════════════
+   𝑺𝑼𝑲𝑼𝑵𝑨 MENU
+   نفس آلية ايتاشي: buttonsMessage + زرار single_select (nativeFlowInfo)
+   عشان زرار "الأقسام" يفتح قايمة منسدلة
+═══════════════════════════════════════ */
 
-/* ═══════════════ الإعدادات ═══════════════ */
-const EMOJI = '⛩️'
 const BOT_NAME = '𝑺𝑼𝑲𝑼𝑵𝑨 𝑩𝑶𝑻'
 const FOOTER = '⛩️ SUKUNA BOT ⛩️'
-const CHANNEL_URL = 'https://whatsapp.com/channel/0029VbBilcVAO7RNV5OlOI0j'
-const TZ = 'Africa/Cairo'
+const CHANNEL = 'https://whatsapp.com/channel/0029VbBilcVAO7RNV5OlOI0j'
 
-// رابط صورة البانر اللي بتظهر فوق القائمة (jpg/png). لو سبته فاضي هيدوّر على media/menu.jpg،
-// ولو مفيش القائمة بتظهر من غير صورة. (الفيديو mp4 مينفعش هنا)
+// رابط صورة (jpg/png) للبانر اللي يظهر فوق القائمة. لو فاضي هتظهر من غير صورة.
 const MENU_IMAGE = ''
-const LOCAL_IMAGE = path.join(process.cwd(), 'media', 'menu.jpg')
 
-const USE_QUOTE_HEADER = true   // الشريط الصغير فوق الصورة (رسالة مقتبسة باسم البوت)
-
-// أوامر داخلية ومش لازم تظهر في القائمة
-const HIDDEN = new Set([
-  'menu', 'اوامر', 'القائمة', 'منيو', 'الاوامر', 'menu_category', 'menu_all',
-  'قناة_المطور', 'قائمة_الاقسام',
-  'لقب_تاكيد', 'لقب_حذف', 'لقب_تغيير', 'دوري_مباريات', 'ماتش_تفاصيل', 'تحميل_خلفية'
-])
-
-// الأقسام: [إيموجي, الاسم]
-const CATEGORIES = {
-  main: ['🏠', 'الرئيسية'],
-  owner: ['👑', 'المطور'],
-  admin: ['👮‍♂️', 'المشرفين'],
-  group: ['👥', 'الجروبات'],
-  groups: ['👥', 'الجروبات'],
-  ai: ['🤖', 'الذكاء الاصطناعي'],
-  downloader: ['📥', 'التحميل'],
-  download: ['📥', 'التحميل'],
-  tools: ['🧰', 'الأدوات'],
-  tool: ['🧰', 'الأدوات'],
-  sports: ['⚽', 'الرياضة'],
-  anime: ['🎌', 'الأنمي'],
-  fun: ['😈', 'التسلية'],
-  game: ['🎮', 'الألعاب'],
-  games: ['🎮', 'الألعاب'],
-  economy: ['💰', 'الاقتصاد'],
-  islam: ['🕌', 'الدين'],
-  religion: ['🕌', 'الدين'],
-  sticker: ['🎨', 'الملصقات'],
-  image: ['🖼️', 'الصور'],
-  images: ['🖼️', 'الصور'],
-  search: ['🔎', 'البحث'],
-  security: ['🛡️', 'الحماية'],
-  protection: ['🛡️', 'الحماية'],
-  info: ['📚', 'المعلومات'],
-  convert: ['🔄', 'التحويل'],
-  music: ['🎵', 'الموسيقى'],
-  other: ['✨', 'متنوع']
+const clockString = ms => {
+  const h = Math.floor(ms / 3600000)
+  const m = Math.floor((ms % 3600000) / 60000)
+  const s = Math.floor((ms % 60000) / 1000)
+  return [h, m, s].map(v => v.toString().padStart(2, '0')).join(':')
 }
-// ترتيب ظهور الأقسام (اللي مش هنا بيتحط بعدهم أبجدياً)
-const ORDER = ['main', 'ai', 'downloader', 'download', 'sports', 'game', 'games', 'fun', 'anime', 'group', 'admin', 'tools', 'owner']
 
-const catIcon = c => CATEGORIES[c]?.[0] || '✦'
-const catName = c => CATEGORIES[c]?.[1] || c
-const catLabel = c => `${catIcon(c)} ${catName(c)}`
-
-/* ═══════════════ أدوات ═══════════════ */
-const clean = v => String(v || '').replace(/\s{2,}/g, ' ').trim()
-const cutText = (v, max) => Array.from(String(v || '')).slice(0, max).join('')
+const cut = (v, max) => Array.from(String(v || '')).slice(0, max).join('')
 const rid = (p = 'btn') => `${p}_${Math.random().toString(36).slice(2, 9)}`
 
-/* ═══════════════ قراءة الأوامر من global.plugins ═══════════════ */
-function fromRegex(re) {
-  let s = re.source.replace(/^\^/, '').replace(/\$$/, '')
-  s = s.replace(/^\((?:\?:)?/, '').replace(/\)$/, '')
-  return s.split('|')
-    .map(x => x.replace(/\\(.)/g, '$1').trim())
-    .filter(x => x && /^[^\s()\[\]*+?{}\\^$|]+$/.test(x))
-}
-
-function commandNames(p) {
-  const c = p?.command
-  if (typeof c === 'string') return [c]
-  if (Array.isArray(c)) return c.filter(x => typeof x === 'string')
-  if (c instanceof RegExp) return fromRegex(c)
-  return []
-}
-
-function describe(p, primary) {
-  if (p.description) return clean(p.description)
-  const help = [].concat(p.help || []).map(String).map(clean).find(Boolean)
-  return help && help !== primary ? help : ''
-}
-
-function getCategories() {
-  const cats = {}
-  const seen = new Set()
-
-  for (const [file, p] of Object.entries(global.plugins || {})) {
-    if (!p || p.hidden || p.disabled) continue
-
-    const names = commandNames(p).filter(n => !HIDDEN.has(n.toLowerCase()) && !n.startsWith('_'))
-    if (!names.length) continue
-
-    const primary = names[0]
-    const k = primary.toLowerCase()
-    if (seen.has(k)) continue
-    seen.add(k)
-
-    const tag = String((Array.isArray(p.tags) ? p.tags[0] : p.tags) || 'other').toLowerCase()
-    ;(cats[tag] ||= []).push({
-      command: primary,
-      aliases: names.slice(1, 3),
-      description: describe(p, primary),
-      file
-    })
+/* ───────────── الأقسام ───────────── */
+const sections = [
+  {
+    title: '👿 مَمَالِكُ سُوكُونَا',
+    rows: [
+      { header: '🎮 الألعاب',          title: '「 مَيْدَانُ الصِّرَاع 」',         id: '.ق1'  },
+      { header: '⚽ الكورة',          title: '「 آلَکْوٌرةّ مًعٌ سِوٌکْوٌنِآ 」',   id: '.ق21' },
+      { header: '⚙️ المشرفين',         title: '「 أَدَوَاتُ الحُكَّام 」',        id: '.ق2'  },
+      { header: '🛡️ الحماية',         title: '「 دِرْعُ المَمْلَكَة 」',          id: '.ق15' },
+      { header: '🧰 الأدوات',          title: '「 تَرْسَانَةُ القُوَّة 」',       id: '.ق3'  },
+      { header: '🔧 الأدوات المتقدمة', title: '「 أَسْلِحَةٌ مُتَقَدِّمَة 」',     id: '.ق16' },
+      { header: '⬇️ التحميل',          title: '「 نَهْبُ الملفات 」',             id: '.ق4'  },
+      { header: '💰 الاقتصاد',         title: '「 خَزِينَةُ اللَّعَنَات 」',      id: '.ق5'  },
+      { header: '🏷️ الألقاب',         title: '「 أَلْقَابُ المَمْلَكَة 」',       id: '.ق10' }
+    ]
+  },
+  {
+    title: '🌑 عَوَالِمُ الظَّلَام',
+    rows: [
+      { header: '🤖 الذكاء الاصطناعي', title: '「 عَقْلُ الشَّيطَان 」',         id: '.ق6'  },
+      { header: '🖼️ الصور',           title: '「 عَيْنُ المَلِك 」',             id: '.ق11' },
+      { header: '🔤 الزخارف',          title: '「 نُقُوشُ الجَحِيم 」',           id: '.ق9'  },
+      { header: '🧷 الملصقات والصوتيات', title: '「 صَدَى اللَّعْنَة 」',          id: '.ق17' },
+      { header: '😈 التسلية',          title: '「 مَلاهِي الجَحِيم 」',           id: '.ق7'  },
+      { header: '🎉 التسلية ٢',        title: '「 مَلاهِي إِضَافِيَّة 」',         id: '.ق19' },
+      { header: '🎌 الأنمي والمانجا',  title: '「 عَالَمُ الأَنْمِي 」',           id: '.ق14' }
+    ]
+  },
+  {
+    title: '🕌 النُّورُ وَالأَسْرَار',
+    rows: [
+      { header: '🕌 الدين',            title: '「 النُّور وَسْط الظَّلام 」',     id: '.ق8'  },
+      { header: '🤲 الادعية',         title: 'ادعي الي ربك',                    id: '.ق20' },
+      { header: '🤖 البوتات الفرعية',  title: '「 جُنُودُ سُوكُونَا 」',           id: '.ق22' },
+      { header: '👿 المطور',          title: '「 صَانِعُ اللَّعْنَة 」',         id: '.ق12' },
+      { header: '📋 كل الأوامر',      title: '「 سِجِلُّ القُوَّة كَامِلاً 」',   id: '.كل_الاوامر' }
+    ]
   }
+]
 
-  for (const c of Object.keys(cats)) cats[c].sort((a, b) => a.command.localeCompare(b.command))
-  return cats
-}
+/* نفس شكل صفوف ايتاشي: title + description + id */
+const listSections = sections.map(s => ({
+  title: cut(s.title, 24),
+  rows: s.rows.map(r => ({
+    title: cut(r.header, 24),
+    description: cut(r.title, 72),
+    id: r.id
+  }))
+}))
 
-function sortedNames(cats) {
-  return Object.keys(cats).sort((a, b) => {
-    const ia = ORDER.indexOf(a), ib = ORDER.indexOf(b)
-    if (ia !== -1 || ib !== -1) return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib)
-    return a.localeCompare(b)
-  })
-}
-
-/* ═══════════════ الصورة ═══════════════ */
-let sharpLib = null
-async function getSharp() {
-  if (!sharpLib) sharpLib = (await import('sharp')).default
-  return sharpLib
-}
-
-let cachedThumb = null
-async function getThumb() {
-  if (cachedThumb) return cachedThumb
-  try {
-    let raw = null
-    if (MENU_IMAGE) {
-      const r = await axios.get(MENU_IMAGE, { responseType: 'arraybuffer', timeout: 15000, headers: { 'User-Agent': 'Mozilla/5.0' } })
-      raw = Buffer.from(r.data)
-    } else if (fs.existsSync(LOCAL_IMAGE)) {
-      raw = fs.readFileSync(LOCAL_IMAGE)
-    }
-    if (!raw?.length) return null
-
+/* ───────────── Baileys ───────────── */
+async function getGenerator() {
+  for (const name of ['angularsockets', '@whiskeysockets/baileys']) {
     try {
-      const sharp = await getSharp()
-      cachedThumb = await sharp(raw).rotate().resize(600, 300, { fit: 'cover', position: 'center' }).jpeg({ quality: 80 }).toBuffer()
-    } catch (e) {
-      console.log('[menu] sharp:', e?.message)
-      cachedThumb = raw
-    }
-    return cachedThumb
-  } catch (e) {
-    console.error('[menu] الصورة فشلت:', e?.message)
-    return null
+      const mod = await import(name)
+      const fn = mod.generateWAMessageFromContent ?? mod.default?.generateWAMessageFromContent
+      if (fn) return fn
+    } catch {}
   }
+  throw new Error('generateWAMessageFromContent مش موجودة')
 }
 
-/* ═══════════════ إرسال الرسالة بالأزرار ═══════════════ */
-function toLegacyButton(b) {
+/* ───────────── الصورة ───────────── */
+let thumbCache = null
+
+async function loadThumb(url) {
+  if (!url) return null
+  const r = await axios.get(url, { responseType: 'arraybuffer', timeout: 25000, maxContentLength: 15 * 1024 * 1024 })
+  let buf = Buffer.from(r.data)
+  try {
+    const sharp = (await import('sharp')).default
+    buf = await sharp(buf).resize(600, 300, { fit: 'cover', position: 'center' }).jpeg({ quality: 80 }).toBuffer()
+  } catch (e) { console.log('[menu] sharp:', e?.message) }
+  return buf
+}
+
+/* ───────────── تحويل الأزرار (زي toLegacyButton في ايتاشي) ───────────── */
+function toLegacyButton(b = {}) {
   if (b.type === 'list') {
     return {
       buttonId: rid('list'),
       buttonText: { displayText: b.text },
       type: 1,
-      nativeFlowInfo: { name: 'single_select', paramsJson: b.paramsJson }
+      nativeFlowInfo: {
+        name: 'single_select',
+        paramsJson: JSON.stringify({ title: b.title || b.text, sections: b.sections })
+      }
     }
   }
-  return { buttonId: String(b.id), buttonText: { displayText: b.text }, type: 1 }
-}
-
-function fakeQuote(conn) {
-  return {
-    key: { participant: '0@s.whatsapp.net', fromMe: false, id: 'SUKUNA_MENU' },
-    message: { locationMessage: { name: `${BOT_NAME} ${EMOJI}`, address: BOT_NAME } },
-    participant: '0@s.whatsapp.net'
+  if (b.type === 'url') {
+    return {
+      buttonId: rid('url'),
+      buttonText: { displayText: b.text },
+      type: 1,
+      nativeFlowInfo: {
+        name: 'cta_url',
+        paramsJson: JSON.stringify({ display_text: b.text, url: b.url, merchant_url: b.url })
+      }
+    }
   }
+  return { buttonId: String(b.id || rid('reply')), buttonText: { displayText: b.text }, type: 1 }
 }
 
-async function sendMenuButtons(conn, jid, { text, footer, buttons, title }, m) {
-  const thumb = await getThumb()
+/* ───────────── إرسال الرسالة ───────────── */
+async function sendNewButtons(conn, jid, { text, buttons, mentions = [], quoted, withImage = true }) {
+  const generateWAMessageFromContent = await getGenerator()
 
-  const content = {
+  if (withImage && MENU_IMAGE && !thumbCache) {
+    try { thumbCache = await loadThumb(MENU_IMAGE) } catch (e) { console.log('[menu] تحميل الصورة فشل:', e?.message) }
+  }
+  const jpegThumbnail = withImage ? (thumbCache || undefined) : undefined
+
+  const build = opts => generateWAMessageFromContent(jid, {
     buttonsMessage: {
       contentText: text,
-      footerText: footer,
+      footerText: FOOTER,
+      headerType: 6,
+      locationMessage: { degreesLatitude: 0, degreesLongitude: 0, name: BOT_NAME, address: BOT_NAME, jpegThumbnail },
       viewOnce: true,
-      contextInfo: {},
-      buttons: buttons.map(toLegacyButton),
-      ...(thumb
-        ? {
-            headerType: 6,
-            locationMessage: {
-              degreesLatitude: 0,
-              degreesLongitude: 0,
-              name: title || BOT_NAME,
-              address: BOT_NAME,
-              jpegThumbnail: thumb
-            }
-          }
-        : { headerType: 1 })
+      contextInfo: mentions.length ? { mentionedJid: mentions } : {},
+      buttons: buttons.map(toLegacyButton)
     }
-  }
+  }, { userJid: conn.user?.id || conn.user?.jid, ...opts })
 
   const biz = {
     tag: 'biz', attrs: {},
     content: [{ tag: 'interactive', attrs: { type: 'native_flow', v: '1' }, content: [{ tag: 'native_flow', attrs: { v: '9', name: 'mixed' } }] }]
   }
-
-  const build = opts => generateWAMessageFromContent(jid, content, { userJid: conn.user?.id || conn.user?.jid, ...opts })
   const relay = async msg => {
     await conn.relayMessage(msg.key.remoteJid || jid, msg.message, { messageId: msg.key.id, additionalNodes: [biz] })
     return msg
   }
 
-  if (USE_QUOTE_HEADER) {
-    try { return await relay(build({ quoted: fakeQuote(conn) })) }
-    catch (e) { console.error('[menu] الإرسال بالشريط فشل:', e?.message || e) }
-  }
-  try { return await relay(build({ quoted: m })) }
-  catch (e) {
-    console.error('[menu] الإرسال مع quoted فشل:', e?.message || e)
+  try { return await relay(build({ quoted })) }
+  catch (e1) {
+    console.error('[menu] الإرسال مع quoted فشل:', e1?.message || e1)
     return await relay(build({}))
   }
 }
 
-/* ═══════════════ القوايم ═══════════════ */
-function buildSections(rows, title) {
-  const sections = []
-  for (let i = 0; i < rows.length; i += 25) {
-    const page = i / 25 + 1
-    sections.push({ title: cutText(page === 1 ? title : `${title} ${page}`, 24), rows: rows.slice(i, i + 25) })
-  }
-  return sections
-}
+/* زرار الأقسام (قايمة منسدلة) */
+const SECTIONS_BUTTON = { type: 'list', text: '🗂️ الأقسام', title: 'اخْتَرْ قِسْمَكَ', sections: listSections }
 
-const makeRow = (id, title, description = '') => ({
-  title: cutText(clean(title), 24),
-  description: cutText(clean(description), 72),
-  id: String(id)
-})
-
-function pickName(conn, m) {
-  try {
-    return clean(m.pushName || m.name || conn.getName?.(m.sender) || 'ضيف') || 'ضيف'
-  } catch {
-    return 'ضيف'
-  }
-}
-
-async function mainMenu(conn, m, prefix) {
-  const started = performance.now()
-
-  const cats = getCategories()
-  const names = sortedNames(cats)
-  const total = names.reduce((n, c) => n + cats[c].length, 0)
-
-  if (!total) return conn.sendMessage(m.chat, { text: '⚠️ مفيش أوامر متحملة.' }, { quoted: m })
-
-  const now = new Date()
-  const date = now.toLocaleDateString('ar-EG', { timeZone: TZ, weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })
-  const time = now.toLocaleTimeString('ar-EG', { timeZone: TZ })
-  const up = Math.floor(process.uptime())
-  const uptime = [Math.floor(up / 3600), Math.floor((up % 3600) / 60), up % 60].map(n => String(n).padStart(2, '0')).join(':')
-  const speed = (performance.now() - started).toFixed(0)
-
-  const body =
-    `${EMOJI} *SUKUNA BOT*\n\n` +
-    `👤 *المستخدم:* ${pickName(conn, m)}\n` +
-    `📅 *التاريخ:* ${date}\n` +
-    `⌛ *الوقت:* ${time}\n\n` +
-    `⏳ *التشغيل:* ${uptime}\n` +
-    `📚 *الأوامر:* ${total}\n` +
-    `📂 *الأقسام:* ${names.length}\n` +
-    `⚡ *الاستجابة:* ${speed}ms\n\n` +
-    `👇 اختر القسم من الزر بالأسفل.`
-
-  const rows = names.map(c => makeRow(`${prefix}menu_category ${c}`, catLabel(c), `${cats[c].length} أمر`))
-  rows.push(makeRow(`${prefix}menu_all`, '📋 كل الأوامر', `${total} أمر`))
-  rows.push(makeRow(`${prefix}ق22`, '🤖 البوتات الفرعية', 'تنصيب بوت فرعي'))
-
-  await sendMenuButtons(conn, m.chat, {
-    title: `${EMOJI} SUKUNA BOT`,
-    text: body,
-    footer: `⚡ ${BOT_NAME}`,
-    buttons: [
-      { type: 'list', text: '🗂️ الأقسام', paramsJson: JSON.stringify({ title: 'اختر القسم', sections: buildSections(rows, '🗂️ الأقسام') }) },
-      { type: 'reply', text: '👨‍💻 المطور', id: `${prefix}تواصل` },
-      { type: 'reply', text: '📢 القناة', id: `${prefix}قناة_المطور` }
-    ]
-  }, m)
-}
-
-/* ═══════════════ نص الأقسام وكل الأوامر ═══════════════ */
-function splitBlocks(blocks, limit = 3000) {
-  const chunks = []
-  let cur = ''
-  for (const b of blocks) {
-    if (cur && cur.length + b.length > limit) { chunks.push(cur); cur = '' }
-    cur += b
-  }
-  if (cur) chunks.push(cur)
-  return chunks
-}
-
-const cmdBlock = (i, prefix) =>
-  `• *${prefix}${i.command}*${i.aliases.length ? ` (${i.aliases.map(a => prefix + a).join('، ')})` : ''}` +
-  `${i.description ? `\n   ↳ ${cutText(i.description, 80)}` : ''}\n\n`
-
-async function categoryMenu(conn, m, prefix, category) {
-  const cats = getCategories()
-  const real = Object.keys(cats).find(k => k.toLowerCase() === String(category || '').toLowerCase())
-
-  if (!real) return conn.sendMessage(m.chat, { text: `❌ القسم ده مش موجود. اكتب ${prefix}menu` }, { quoted: m })
-
-  const list = cats[real]
-  const header = `${EMOJI} *${catLabel(real)}*\n\n📚 *الأوامر:* ${list.length}\n\n`
-  const footer = `🏠 اكتب ${prefix}menu للرجوع للقائمة الرئيسية\n\n> ${FOOTER}`
-  const chunks = splitBlocks(list.map(i => cmdBlock(i, prefix)))
-
-  for (let i = 0; i < chunks.length; i++) {
-    const text = (i === 0 ? header : '') + chunks[i] + (i === chunks.length - 1 ? footer : '')
-    await conn.sendMessage(m.chat, { text: text.trimEnd() }, { quoted: m })
-  }
-}
-
-async function allCommands(conn, m, prefix) {
-  const cats = getCategories()
-  const names = sortedNames(cats)
-  const total = names.reduce((n, c) => n + cats[c].length, 0)
-
-  const blocks = [`${EMOJI} *كل الأوامر*\n\n📚 *الإجمالي:* ${total}\n\n`]
-  for (const c of names) {
-    blocks.push(`*${catLabel(c)}* (${cats[c].length})\n`)
-    blocks.push(cats[c].map(i => `${prefix}${i.command}`).join(' • ') + '\n\n')
-  }
-  blocks.push(`🏠 اكتب ${prefix}menu للرجوع للقائمة الرئيسية\n\n> ${FOOTER}`)
-
-  for (const chunk of splitBlocks(blocks)) {
-    await conn.sendMessage(m.chat, { text: chunk.trimEnd() }, { quoted: m })
-  }
-}
-
-async function channelInfo(conn, m) {
-  await conn.sendMessage(m.chat, {
-    text: `${EMOJI} *${BOT_NAME}*\n\n📢 *القناة الرسمية:*\n${CHANNEL_URL}\n\n> ${FOOTER}`
-  }, { quoted: m })
-}
-
-/* ═══════════════ HANDLER ═══════════════ */
-const handler = async (m, { conn, args = [], usedPrefix = '.', command }) => {
-  const cmd = String(command || '').replace(/^[.!#/]/, '').toLowerCase()
+/* ───────────── HANDLER ───────────── */
+const handler = async (m, ctx) => {
+  const { conn, command, usedPrefix = '.' } = ctx
+  const cmd = String(command || '').replace(/^[.!#/]/, '')
 
   try {
-    if (cmd === 'menu_category') return await categoryMenu(conn, m, usedPrefix, args[0])
-    if (cmd === 'menu_all') return await allCommands(conn, m, usedPrefix)
-    if (cmd === 'قناة_المطور') return await channelInfo(conn, m)
-
-    // القائمة الرئيسية (menu / اوامر / القائمة / منيو / الاوامر)
-    await conn.sendMessage(m.chat, { react: { text: '⏳', key: m.key } }).catch(() => {})
-    try {
-      await mainMenu(conn, m, usedPrefix)
-    } catch (e) {
-      // احتياطي: قائمة نصية لو الأزرار فشلت
-      console.error('[menu] الأزرار فشلت، هبعت نص:', e?.stack || e)
-      const cats = getCategories()
-      const lines = sortedNames(cats).map(c => `${catLabel(c)} ⟶ ${usedPrefix}menu_category ${c}`)
-      await conn.sendMessage(m.chat, {
-        text: `${EMOJI} *SUKUNA BOT*\n\n${lines.join('\n')}\n\n📋 ${usedPrefix}menu_all\n\n> ${FOOTER}`
-      }, { quoted: m })
+    /* زرار القناة */
+    if (cmd === 'قناة_المطور') {
+      return conn.sendMessage(m.chat, { text: `📢 *قناة المطور:*\n${CHANNEL}\n\n> ${FOOTER}` }, { quoted: m })
     }
-    await conn.sendMessage(m.chat, { react: { text: '✅', key: m.key } }).catch(() => {})
 
-  } catch (e) {
-    console.error('[menu] خطأ:', e?.stack || e)
-    await conn.sendMessage(m.chat, { text: `❌ خطأ في القائمة\n${String(e?.message || e)}` }, { quoted: m }).catch(() => {})
+    /* أمر مستقل لفتح القايمة */
+    if (cmd === 'قائمة_الاقسام') {
+      try {
+        return await sendNewButtons(conn, m.chat, {
+          text: '🩸 *اخْتَرْ قِسْمَكَ أَيُّهَا الضَّعِيف* 👇',
+          quoted: m,
+          withImage: false,
+          buttons: [SECTIONS_BUTTON]
+        })
+      } catch (e) {
+        console.error('[menu] القايمة فشلت، هرجع للمكتبة:', e?.stack || e)
+        return await sendButtons(conn, m.chat, {
+          text: '🩸 *اخْتَرْ قِسْمَكَ أَيُّهَا الضَّعِيف*',
+          buttons: [btn.list('🩸 الأقسام', sections)]
+        }, m)
+      }
+    }
+
+    /* القائمة الرئيسية */
+    const rtotalreg = Object.keys(global.db.data.users || {}).length
+    const now = new Date()
+    const week = now.toLocaleDateString('ar-TN', { weekday: 'long' })
+    const time = now.toLocaleDateString('ar-TN', { year: 'numeric', month: 'long', day: 'numeric' })
+    const uptime = clockString(process.uptime() * 1000)
+
+    const user = global.db.data.users[m.sender] || {}
+    const level = user.level || user.exp || user.xp || 0
+    const role = user.role || user.rank || 'بَشَرٌ تَافِه'
+    const mentionId = m.sender
+
+    await conn.sendMessage(m.chat, { react: { text: '🩸', key: m.key } })
+
+    const menuText = `
+🔱 *S U K U N A  B O T* 🔱
+𝒌𝒊𝒏𝒈 𝒐𝒇 𝒄𝒖𝒓𝒔𝒆𝒔 ⚡️
+
+🩸 *هَهْ…* جِئْتَ تَسْتَدْعِينِي يَا *@${mentionId.split('@')[0]}*؟
+*أَنْتَ تَعْرِفُ ثَمَنَ هَذَا…*
+
+━━━━━━━━━━━━━━━━━━━━━━━
+
+📅 *اليوم* ⟶ ${week}
+📆 *التاريخ* ⟶ ${time}
+⏱️ *وقت تشغيلي* ⟶ \`${uptime}\`
+
+━━━━━━━━━━━━━━━━━━━━━━━
+
+🎖️ *مستواك* ⟶ ${level}
+👑 *رتبتك* ⟶ ${role}
+👥 *العبيد المسجّلون* ⟶ ${rtotalreg}
+
+━━━━━━━━━━━━━━━━━━━━━━━
+*❝ لا يُوجَدُ عَدُوٌّ لَا أَسْتَطِيعُ سَحْقَهُ…*
+*   وَلا طَلَبٌ لا يَأْتِي بِثَمَن ❞*
+━━━━━━━━━━━━━━━━━━━━━━━
+
+👇 *اخْتَرْ مِنَ الأَزْرَارِ بِالأَسْفَل*`.trim()
+
+    try {
+      await sendNewButtons(conn, m.chat, {
+        text: menuText,
+        mentions: [mentionId],
+        quoted: m,
+        buttons: [
+          SECTIONS_BUTTON,
+          { id: `${usedPrefix}تواصل`,      text: '👿 المطور' },
+          { id: `${usedPrefix}قناة_المطور`, text: '📢 القناة' }
+        ]
+      })
+    } catch (e) {
+      // احتياطي: الشكل القديم لو الجديد فشل
+      console.error('[menu] الأزرار الجديدة فشلت، هرجع للقديم:', e?.stack || e)
+      await sendButtons(conn, m.chat, {
+        text: menuText,
+        video: { url: 'https://files.catbox.moe/2bi3iw.mp4' },
+        gif: true,
+        mentions: [mentionId],
+        buttons: [
+          btn.list('🩸 اخْتَرْ قِسْمَكَ أَيُّهَا الضَّعِيف', sections),
+          btn.url('🩸 مَمْلَكَةُ المُطَوِّر', CHANNEL),
+          btn.reply('☠️ تَحَدَّثْ إِلَى الصَّانِع', '.تواصل')
+        ]
+      }, m)
+    }
+
+  } catch (err) {
+    console.error('[ SUKUNA BOT ] خطأ في القائمة:', err)
+    await conn.sendMessage(m.chat, {
+      text: '🩸 *حَتَّى مَلِكُ اللَّعَنَات يَوَاجِهُ عَقَبَات…*\n⚠️ حدث خطأ أثناء تحميل القائمة!'
+    }, { quoted: m })
   }
 }
 
 handler.help = ['menu', 'اوامر']
 handler.tags = ['main']
-handler.command = /^(menu|اوامر|الاوامر|القائمة|منيو|menu_category|menu_all|قناة_المطور|قائمة_الاقسام)$/i
+handler.command = ['menu', 'اوامر', 'القائمة', 'قائمة_الاقسام', 'قناة_المطور']
 
 export default handler
