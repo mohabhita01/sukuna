@@ -8,7 +8,7 @@ import axios from 'axios';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { generateWAMessageFromContent, proto } from '@whiskeysockets/baileys';
-import { loadPlugins } from '../../handlers/loader.js';
+import { loadPlugins } from '../handlers/loader.js';
 
 // بديل __dirname في ESM
 const __filename = fileURLToPath(import.meta.url);
@@ -26,12 +26,12 @@ const TELEGRAM_USER = "it_1zc";
 const TELEGRAM_URL = `https://t.me/${TELEGRAM_USER}`;
 const CHANNEL_URL = "https://whatsapp.com/channel/0029Vb9SLwSDOQIbfUN08F45";
 
-const IMAGE_PATH = path.join(__dirname, "../../media/menu.jpg");
+const IMAGE_PATH = path.join(__dirname, "../media/menu.jpg");
 const IMAGE_URL = "https://upload.satoru.click/files/177da4.jpg";
 
 // تحميل الـ prefix من ملف الكونفج (require الأصلي كان متزامن، هنا بنستخدم dynamic import)
 let PREFIX = ".";
-for (const p of ["../../config.js", "../config.js", "../../../config.js"]) {
+for (const p of ["../config.js", "../../config.js", "./config.js"]) {
     try {
         const mod = await import(p);
         const cfg = mod.default ?? mod;
@@ -761,7 +761,7 @@ async function executeMenuCommand(sock, msg, command) {
     }
 
     try {
-        const handlerMod = await import("../../handlers/handler.js");
+        const handlerMod = await import("../handlers/handler.js");
         const handler = handlerMod.default ?? handlerMod;
 
         if (typeof handler.executeCommand === "function") {
