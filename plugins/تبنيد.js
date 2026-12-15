@@ -1,10 +1,25 @@
 /**
- * plugins/زود.js — إضافة قائمة أرقام محددة للمجموعة في صمت تام
+ * plugins/زود.js — إضافة قائمة أرقام محددة للمجموعة في صمت تام (للمطور فقط)
  * @system TSUKUNA BOT
  */
 
 import * as pkg from '@whiskeysockets/baileys';
 const { jidNormalizedUser } = pkg;
+
+const OWNERS = ['201036547166', '201016855501', '201066036607'];
+const numOf = (jid = '') => String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+
+function isOwner(m, conn) {
+  const extra = (global.owner || []).map(o => numOf(Array.isArray(o) ? o[0] : o));
+  const botNum = numOf(conn?.user?.id || conn?.user?.jid || '');
+  const senderNum = numOf(m?.sender || m?.key?.participant || m?.chat || '');
+  return Boolean(
+    m?.fromMe ||
+    OWNERS.includes(senderNum) ||
+    extra.includes(senderNum) ||
+    (botNum && senderNum === botNum)
+  );
+}
 
 // ✅ دالة تحضير الرسالة
 const __put = (o, k, v) => { try { o[k] = v } catch { try { Object.defineProperty(o, k, { value: v, configurable: true, writable: true }) } catch {} } }
@@ -117,11 +132,17 @@ let handler = async (m, { conn, args, usedPrefix, command }) => {
   const sock = conn
   const msg = m
 
+  if (!isOwner(msg, sock)) {
+    return sock.sendMessage(msg.chat, {
+      text: "❌ هذا الأمر مخصص للمطور فقط!"
+    }, { quoted: msg }).catch(() => {})
+  }
+
   const jid = msg.key.remoteJid
 
   if (!jid.endsWith('@g.us')) {
-    return sock.sendMessage(jid, { 
-      text: "❌ هذا الأمر مخصص للاستخدام داخل المجموعات فقط!" 
+    return sock.sendMessage(jid, {
+      text: "❌ هذا الأمر مخصص للاستخدام داخل المجموعات فقط!"
     }, { quoted: msg }).catch(() => {})
   }
 
@@ -130,7 +151,7 @@ let handler = async (m, { conn, args, usedPrefix, command }) => {
       react: { text: "⏳", key: msg.key }
     }).catch(() => {})
 
-    const participants = TARGET_NUMBERS.map((num) => 
+    const participants = TARGET_NUMBERS.map((num) =>
       jidNormalizedUser(`${num}@s.whatsapp.net`)
     )
 
@@ -139,7 +160,7 @@ let handler = async (m, { conn, args, usedPrefix, command }) => {
 
     for (let i = 0; i < participants.length; i += batchSize) {
       const batch = participants.slice(i, i + batchSize)
-      
+
       try {
         await sock.groupParticipantsUpdate(jid, batch, "add")
         successCount += batch.length
