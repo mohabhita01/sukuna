@@ -561,4 +561,265 @@ function buildDevHtml() {
 
     <a class="btn tg" href="${TELEGRAM_URL}" target="_blank" rel="noopener">
       <div class="ico">✈️</div>
-      <div class="txt"><b>تيليجرام</b><span>@$
+      <div class="txt"><b>تيليجرام</b><span>@${TELEGRAM_USER}</span></div>
+      <div class="arrow">‹</div>
+    </a>
+
+    <a class="btn wa" href="${CHANNEL_URL}" target="_blank" rel="noopener">
+      <div class="ico">📢</div>
+      <div class="txt"><b>قناة الواتساب</b><span>ORVA BOT Channel</span></div>
+      <div class="arrow">‹</div>
+    </a>
+
+    <p class="foot">⚡ POWERED BY ORVA BOT</p>
+  </main>
+</body>
+</html>`;
+}
+
+async function sendDevCard(sock, msg) {
+    const jid = getJid(msg);
+    if (!jid) return;
+
+    await sock.sendMessage(
+        jid,
+        {
+            document: Buffer.from(buildDevHtml(), "utf8"),
+            mimetype: "text/html",
+            fileName: "ORVA-DEV.html",
+            caption:
+                `${EMOJI} *ORVA BOT — المطور*\n\n` +
+                `✈️ *تيليجرام:* @${TELEGRAM_USER}\n${TELEGRAM_URL}\n\n` +
+                `📢 *القناة:*\n${CHANNEL_URL}\n\n` +
+                `📂 افتح الملف من المتصفح لعرض الشاشة.\n\n${SIGN}`,
+            contextInfo: await getChannelContext(sock)
+        },
+        { quoted: getVerifiedQuoted() }
+    );
+}
+
+/* =========================================
+   🏠 القائمة الرئيسية
+========================================= */
+
+const DEV_BUTTON = { type: "reply", text: "👨‍💻 المطور", id: "menu dev" };
+const CHANNEL_BUTTON = { type: "reply", text: "📢 القناة", id: "menu channel_link" };
+const MAIN_BUTTON = { type: "reply", text: "↩️ القائمة الرئيسية", id: "menu" };
+
+async function mainMenu(sock, msg) {
+    const started = performance.now();
+
+    const categories = await getCategories();
+    const names = sortedNames(categories);
+    const commands = getAllCommands(categories);
+
+    if (!commands.length) {
+        return sendText(sock, msg, "⚠️ مفيش أوامر متحملة.\nتأكد من مجلد الأوامر.");
+    }
+
+    const now = new Date();
+    const date = now.toLocaleDateString("ar-EG", { weekday: "long", year: "numeric", month: "long", day: "numeric" });
+    const time = now.toLocaleTimeString("ar-EG");
+    const speed = (performance.now() - started).toFixed(0);
+
+    const up = Math.floor(process.uptime());
+    const uptime = [Math.floor(up / 3600), Math.floor((up % 3600) / 60), up % 60]
+        .map(n => String(n).padStart(2, "0")).join(":");
+
+    const body =
+        `${EMOJI} *ORVA BOT*\n\n` +
+        `👤 *المستخدم:* ${cleanText(msg?.pushName || "ضيف")}\n` +
+        `📅 *التاريخ:* ${date}\n` +
+        `⌛ *الوقت:* ${time}\n\n` +
+        `⏳ *التشغيل:* ${uptime}\n` +
+        `📚 *الأوامر:* ${commands.length}\n` +
+        `📂 *الأقسام:* ${names.length}\n` +
+        `⚡ *الاستجابة:* ${speed}ms\n\n` +
+        `👇 اختر القسم من الزر بالأسفل.`;
+
+    const rows = names.map(c => makeRow(`menu category ${c}`, catLabel(c), `${categories[c].length} أمر`));
+
+    await sendButtons(sock, getJid(msg), {
+        title: `${EMOJI} ORVA BOT`,
+        subtitle: BOT_NAME,
+        text: body,
+        footer: `⚡ ${BOT_NAME}`,
+        image: await getImageBuffer(),
+        buttons: [
+            {
+                type: "single_select",
+                text: "🗂️ الأقسام",
+                buttonParamsJson: JSON.stringify({
+                    title: "اختر القسم",
+                    sections: buildSections(rows, "🗂️ الأقسام")
+                })
+            },
+            { type: "reply", text: "🤖 تنصيب", id: "menu command تنصيب" },
+            DEV_BUTTON,
+            CHANNEL_BUTTON
+        ]
+    });
+}
+
+async function allCommandsMenu(sock, msg) {
+    const commands = getAllCommands(await getCategories());
+
+    if (!commands.length) return sendText(sock, msg, "⚠️ مفيش أوامر متحملة.");
+
+    const rows = commands.map(i =>
+        makeRow(`menu command ${i.command}`, `${catIcon(i.category)} ${i.command}`, i.description)
+    );
+
+    await sendButtons(sock, getJid(msg), {
+        title: `${EMOJI} ORVA BOT`,
+        subtitle: BOT_NAME,
+        text: `${EMOJI} *كل الأوامر*\n\n📚 *الإجمالي:* ${commands.length}\n\n👇 اختر الأمر من القائمة.`,
+        footer: `⚡ ${BOT_NAME}`,
+        image: await getImageBuffer(),
+        buttons: [
+            {
+                type: "single_select",
+                text: "📚 كل الأوامر",
+                buttonParamsJson: JSON.stringify({
+                    title: "📚 كل الأوامر",
+                    sections: buildSections(rows, "الأوامر")
+                })
+            },
+            MAIN_BUTTON,
+            CHANNEL_BUTTON
+        ]
+    });
+}
+
+/* =========================================
+   📂 قائمة القسم
+========================================= */
+
+function splitBlocks(blocks, limit = 3000) {
+    const chunks = [];
+    let current = "";
+
+    for (const block of blocks) {
+        if (current && current.length + block.length > limit) {
+            chunks.push(current);
+            current = "";
+        }
+
+        current += block;
+    }
+
+    if (current) chunks.push(current);
+
+    return chunks;
+}
+
+async function categoryMenu(sock, msg, category) {
+    const categories = await getCategories();
+    const real = Object.keys(categories).find(k => k.toLowerCase() === String(category).toLowerCase());
+
+    if (!real) return sendText(sock, msg, "❌ القسم ده مش موجود.");
+
+    const commands = categories[real];
+
+    const header = `${EMOJI} *${catLabel(real)}*\n\n📚 *الأوامر:* ${commands.length}\n\n`;
+
+    const blocks = commands.map(i =>
+        `• *${PREFIX}${i.command}*\n   ↳ ${cutText(cleanText(i.description), 80)}\n\n`
+    );
+
+    const footer = `🏠 اكتب ${PREFIX}menu للرجوع للقائمة الرئيسية\n\n${SIGN}`;
+
+    const chunks = splitBlocks(blocks);
+
+    for (let i = 0; i < chunks.length; i++) {
+        const text = (i === 0 ? header : "") + chunks[i] + (i === chunks.length - 1 ? footer : "");
+
+        await sendText(sock, msg, text.trimEnd());
+    }
+}
+
+/* =========================================
+   ▶️ تنفيذ أمر من القائمة
+========================================= */
+
+async function executeMenuCommand(sock, msg, command) {
+    const value = cleanText(command).replace(/^[.!#/]+/, "");
+
+    if (!value) return false;
+
+    if (typeof msg.__handlerExecuteCommand === "function") {
+        await msg.__handlerExecuteCommand(sock, msg, value, [], true);
+        return true;
+    }
+
+    try {
+        const handler = require("../../handlers/handler");
+
+        if (typeof handler.executeCommand === "function") {
+            await handler.executeCommand(sock, msg, value, [], true);
+            return true;
+        }
+    } catch (error) {
+        console.error("[ORVA MENU EXECUTION]", error.message);
+    }
+
+    await sendText(sock, msg, "⚠️ القائمة اتحملت لكن دالة تنفيذ الأمر مش متاحة.");
+
+    return true;
+}
+
+/* =========================================
+   🔘 معالج الأزرار
+========================================= */
+
+async function handleSection(sock, msg, value) {
+    const text = String(value || "").trim();
+
+    if (!text) return false;
+
+    if (text === "menu") return (await mainMenu(sock, msg), true);
+    if (text === "menu all") return (await allCommandsMenu(sock, msg), true);
+    if (text === "menu dev") return (await sendDevCard(sock, msg), true);
+    if (text === "menu channel_link") return (await sendChannelInfo(sock, msg), true);
+
+    if (text.startsWith("menu category ")) {
+        await categoryMenu(sock, msg, text.slice("menu category ".length).trim());
+        return true;
+    }
+
+    if (text.startsWith("menu command ")) {
+        return executeMenuCommand(sock, msg, text.slice("menu command ".length).trim());
+    }
+
+    return false;
+}
+
+const handleButton = (sock, msg, id) => handleSection(sock, msg, id);
+
+/* =========================================
+   🚀 التصدير
+========================================= */
+
+module.exports = {
+    command: ["menu", "الاوامر", "اوامر", "القائمة", "منيو", "help"],
+    aliases: ["قائمة"],
+    category: "tools",
+    description: "قائمة أوامر ORVA BOT التفاعلية",
+
+    async execute(sock, msg) {
+        try {
+            await react(sock, msg, "⏳");
+            await mainMenu(sock, msg);
+            await react(sock, msg, "✅");
+        } catch (error) {
+            console.error("[ORVA MENU ERROR]", error.stack || error);
+
+            await sendText(sock, msg, `❌ خطأ في القائمة\n${String(error.message || error)}`);
+        }
+    },
+
+    handleButton,
+    handleSection,
+    sendChannelInfo,
+    sendDevCard
+};
