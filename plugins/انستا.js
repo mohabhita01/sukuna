@@ -1,6 +1,5 @@
 // plugins/انستا.js
-// ✧ Instagram Downloader 🎬 (v6)
-// الترتيب: ig-web (كوكيز) ← ig-mobile (كوكيز) ← yt-dlp (كوكيز) ← saveig ← btch
+// ✧ Instagram Downloader 🎬 (v7)
 
 import axios from 'axios'
 import fs from 'fs'
@@ -8,14 +7,14 @@ import os from 'os'
 import path from 'path'
 import { execFile } from 'child_process'
 
-const DEBUG = true   // يعرض تفاصيل الفشل في رسالة الواتساب (خليه false بعد ما يشتغل)
+const DEBUG = true // يعرض تفاصيل الفشل في رسالة الواتساب (خليه false بعد ما يشتغل)
 
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36'
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 const IG_APP_UA = 'Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 458229237)'
-const IG_WEB_APP_ID = '936619743392459'      // معرّف نسخة الويب
-const IG_MOBILE_APP_ID = '567067343352427'   // معرّف تطبيق أندرويد
+const IG_WEB_APP_ID = '936619743392459'
+const IG_MOBILE_APP_ID = '567067343352427'
 
-const send = (conn, chat, text, quoted) => conn.sendMessage(chat, { text }, { quoted })
+const send = (conn, m, text) => conn.sendMessage(m.chat, { text }, { quoted: m })
 
 const SKIP_KEYS = /thumb|preview|cover|avatar|profile|poster|icon|logo/i
 
@@ -43,6 +42,11 @@ export function extractFromHtml(html) {
             if (/\.(mp4|jpg|jpeg|png|webp)(\?|$)|dl\.|download|cdn/i.test(u)) out.add(u)
         }
     }
+    if (!out.size) {
+        for (const m of String(html).matchAll(/<(?:video|source)[^>]+src="(https?:\/\/[^"]+)"/gi)) {
+            out.add(m[1].replace(/&amp;/g, '&'))
+        }
+    }
     return [...out]
 }
 
@@ -50,8 +54,6 @@ const snippet = d => {
     try { return (typeof d === 'string' ? d : JSON.stringify(d)).replace(/\s+/g, ' ').slice(0, 110) } catch { return '' }
 }
 
-// ━━━ الكوكيز ━━━
-// IG_COOKIES = "sessionid=...; csrftoken=...; ds_user_id=..."  أو ملف ig_cookies.txt (Netscape)
 function getCookieString() {
     const raw = (process.env.IG_COOKIES || '').trim()
     if (raw.includes('sessionid=')) return raw
@@ -70,7 +72,6 @@ function getCookieString() {
     return pairs.join('; ')
 }
 
-// "k=v; k2=v2" → ملف Netscape (لـ yt-dlp)
 function cookiesToNetscape(cookie) {
     const lines = ['# Netscape HTTP Cookie File']
     for (const part of cookie.split(';')) {
@@ -83,7 +84,6 @@ function cookiesToNetscape(cookie) {
     return lines.join('\n') + '\n'
 }
 
-// ━━━ shortcode → media id ━━━
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
 const shortcodeToId = (sc) => {
     let id = 0n
@@ -92,7 +92,6 @@ const shortcodeToId = (sc) => {
 }
 const parseIgUrl = (url) => String(url).match(/instagram\.com\/(?:[^/?#]+\/)?(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/i)
 
-// ━━━ هيدرز الويب والموبايل ━━━
 const webHeaders = (cookie, shortcode) => ({
     'User-Agent': UA,
     'X-IG-App-ID': IG_WEB_APP_ID,
@@ -115,9 +114,6 @@ const mobileHeaders = (cookie) => ({
     Accept: '*/*'
 })
 
-// ━━━ المزوّدين ━━━
-
-// جلب معلومات المنشور من API إنستجرام (ويب أو موبايل)
 async function fetchMediaInfo(url, mode) {
     const cookie = getCookieString()
     if (!cookie) throw new Error('مفيش كوكيز (حط IG_COOKIES)')
@@ -157,7 +153,6 @@ async function fetchMediaInfo(url, mode) {
 const viaWeb = (url) => fetchMediaInfo(url, 'web')
 const viaMobile = (url) => fetchMediaInfo(url, 'mobile')
 
-// yt-dlp (بالكوكيز كملف Netscape)
 const ytdlp = (url) => new Promise((resolve, reject) => {
     const cookie = getCookieString()
     let tmp = null
@@ -200,17 +195,42 @@ const ajaxSearch = (host) => async (url) => {
     return links
 }
 
+const viaEmbedMirror = async (url) => {
+    const mm = parseIgUrl(url)
+    if (!mm) throw new Error('الرابط غير صالح')
+    const [, sc] = mm
+    const type = /\/reel\//i.test(url) ? 'reel' : 'p'
+    const candidates = [
+        `https://www.ddinstagram.com/${type}/${sc}/`,
+        `https://kkinstagram.com/${type}/${sc}/`
+    ]
+    for (const target of candidates) {
+        try {
+            const res = await axios.get(target, {
+                headers: { 'User-Agent': UA, Accept: 'text/html,*/*' },
+                timeout: 20000,
+                maxRedirects: 5
+            })
+            const html = typeof res.data === 'string' ? res.data : ''
+            const links = extractFromHtml(html)
+            if (links.length) return links
+        } catch {}
+    }
+    throw new Error('لم يتم العثور على وسائط في المرايا البديلة')
+}
+
 const PROVIDERS = [
     { name: 'ig-web', run: viaWeb },
     { name: 'ig-mobile', run: viaMobile },
     { name: 'yt-dlp', run: ytdlp },
     { name: 'saveig', run: ajaxSearch('v3.saveig.app') },
+    { name: 'snapinsta', run: ajaxSearch('snapinsta.app') },
+    { name: 'mirror', run: viaEmbedMirror },
     { name: 'btch', run: viaPackage('btch-downloader', (m, u) => (m.igdl || m.default?.igdl)(u)) },
 ]
 
 const shortErr = e => e.response?.status ? `HTTP ${e.response.status}` : (e.code || e.message || 'unknown').toString().slice(0, 140)
 
-// ━━━ فحص الكوكيز (بيتكاش 10 دقايق) ━━━
 let cookieCheck = { time: 0, text: '' }
 async function checkCookies() {
     if (Date.now() - cookieCheck.time < 10 * 60_000) return cookieCheck.text
@@ -227,7 +247,7 @@ async function checkCookies() {
                 headers: webHeaders(cookie), timeout: 20000
             })
             const u = r.data?.user?.username
-            text = u ? `صالحة (حساب @${u})` : 'اتقبلت لكن مفيش يوزر في الرد'
+            text = u ? `صالحة (حساب @${u})` : 'غير نشطة أو منتهية (مفيش يوزر في الرد — استخرج كوكيز جديدة)'
         } catch (e) {
             const s = e.response?.status
             text = (s === 400 || s === 401 || s === 403)
@@ -239,7 +259,6 @@ async function checkCookies() {
     return text
 }
 
-// ━━━ تحميل ━━━
 export function sniff(buf, mime = '') {
     if (mime.startsWith('video/')) return 'video'
     if (mime.startsWith('image/')) return 'image'
@@ -282,7 +301,7 @@ async function handleDownload(m, conn, url) {
         const details = DEBUG
             ? `\n\n🔧 *تفاصيل (للمطور):*\n🍪 الكوكيز: ${cookieStatus}\n${errors.map(e => `• ${e}`).join('\n')}`
             : ''
-        return send(conn, m.chat, `❌ فشل تحميل الرابط\nتأكد إن المنشور مش private${details}`, m)
+        return send(conn, m, `❌ فشل تحميل الرابط\nتأكد إن المنشور مش private${details}`)
     }
 
     let sent = 0
@@ -303,16 +322,16 @@ async function handleDownload(m, conn, url) {
 
     if (!sent) {
         await react('❌')
-        return send(conn, m.chat, '❌ لقيت الروابط بس تعذّر تحميل الملفات، حاول مرة أخرى', m)
+        return send(conn, m, '❌ لقيت الروابط بس تعذّر تحميل الملفات، حاول مرة أخرى')
     }
     await react('✅')
 }
 
 let handler = async (m, { conn, text, usedPrefix, command }) => {
     const input = (text || '').trim()
-    if (!input) return send(conn, m.chat, `📷 *Instagram Downloader*\n\nمثال:\n${usedPrefix}${command} https://www.instagram.com/p/...`, m)
+    if (!input) return send(conn, m, `📷 *Instagram Downloader*\n\nمثال:\n${usedPrefix}${command} https://www.instagram.com/p/...`)
     if (input.includes('instagram.com')) return handleDownload(m, conn, input)
-    return send(conn, m.chat, '❌ ابعت رابط Instagram صحيح', m)
+    return send(conn, m, '❌ ابعت رابط Instagram صحيح')
 }
 
 handler.help = ['انستا <رابط>']
