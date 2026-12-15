@@ -195,18 +195,19 @@ const handler = async (m, ctx) => {
     /* زرار الأقسام ← القايمة المنسدلة */
     if (cmd === 'قائمة_الاقسام') {
       try {
+        // الطريقة الأساسية: نفس مكتبة الأزرار اللي بتفتح القايمة عندك
+        return await sendButtons(conn, m.chat, {
+          text: '🩸 *اخْتَرْ قِسْمَكَ أَيُّهَا الضَّعِيف*',
+          buttons: [btn.list('🩸 الأقسام', sections)]
+        }, m)
+      } catch (e) {
+        console.error('[menu] btn.list فشلت، هجرب الإرسال اليدوي:', e?.stack || e)
         return await sendList(conn, m.chat, {
           text: '🩸 *اخْتَرْ قِسْمَكَ أَيُّهَا الضَّعِيف* 👇',
           buttonText: '🩸 الأقسام',
           listSections: nativeSections,
           quoted: m
         })
-      } catch (e) {
-        console.error('[menu] القايمة الجديدة فشلت، هرجع للمكتبة:', e?.stack || e)
-        return await sendButtons(conn, m.chat, {
-          text: '🩸 *اخْتَرْ قِسْمَكَ أَيُّهَا الضَّعِيف*',
-          buttons: [btn.list('🩸 الأقسام', sections)]
-        }, m)
       }
     }
 
