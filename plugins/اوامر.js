@@ -13,7 +13,7 @@ const FOOTER = '⛩️ SUKUNA BOT ⛩️'
 const CHANNEL = 'https://whatsapp.com/channel/0029VbBilcVAO7RNV5OlOI0j'
 
 // رابط صورة (jpg/png) للبانر اللي يظهر فوق القائمة. لو فاضي هتظهر من غير صورة.
-const MENU_IMAGE = ''
+const MENU_IMAGE = 'https://files.catbox.moe/6l1lsb.jpg'
 
 const clockString = ms => {
   const h = Math.floor(ms / 3600000)
@@ -77,7 +77,7 @@ const listSections = sections.map(s => ({
 
 /* ───────────── Baileys ───────────── */
 async function getGenerator() {
-  for (const name of ['angularsockets', '@whiskeysockets/baileys']) {
+  for (const name of ['@whiskeysockets/baileys', 'angularsockets']) {
     try {
       const mod = await import(name)
       const fn = mod.generateWAMessageFromContent ?? mod.default?.generateWAMessageFromContent
@@ -133,7 +133,12 @@ async function sendNewButtons(conn, jid, { text, buttons, mentions = [], quoted,
   const generateWAMessageFromContent = await getGenerator()
 
   if (withImage && MENU_IMAGE && !thumbCache) {
-    try { thumbCache = await loadThumb(MENU_IMAGE) } catch (e) { console.log('[menu] تحميل الصورة فشل:', e?.message) }
+    try {
+      thumbCache = await loadThumb(MENU_IMAGE)
+      console.log('[menu] الصورة اتحمّلت:', thumbCache?.length, 'bytes')
+    } catch (e) {
+      console.log('[menu] تحميل الصورة فشل:', e?.message)
+    }
   }
   const jpegThumbnail = withImage ? (thumbCache || undefined) : undefined
 
