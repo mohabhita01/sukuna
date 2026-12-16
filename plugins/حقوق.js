@@ -34,34 +34,73 @@ function buildAudioStickerPayload(stickerMsg, audioMsg) {
 
 function unwrapMessage(msg) {
   let x = msg || {}
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 8; i++) {
     const inner =
       x.ephemeralMessage?.message ||
       x.viewOnceMessage?.message ||
       x.viewOnceMessageV2?.message ||
       x.viewOnceMessageV2Extension?.message ||
-      x.documentWithCaptionMessage?.message
+      x.documentWithCaptionMessage?.message ||
+      x.editedMessage?.message ||
+      x.associatedChildMessage?.message
     if (!inner) break
     x = inner
   }
   return x
 }
 
-function findAudioStickerData(q) {
-  const raw = unwrapMessage(q?.message || q?.msg || q?.fakeObj?.message || {})
-  const fromAudioSticker = raw?.audioStickerMessage?.message?.stickerMessage
-  if (fromAudioSticker) {
-    return {
-      stickerMsg: fromAudioSticker,
-      audioMsg: fromAudioSticker.audioMessage || raw?.audioStickerMessage?.audioMessage || null
+function deepFindAudio(obj, depth = 0) {
+  if (!obj || typeof obj !== 'object' || depth > 7) return null
+  if (obj.audioMessage && typeof obj.audioMessage === 'object') {
+    return obj.audioMessage
+  }
+  if (obj.mimetype && String(obj.mimetype).toLowerCase().includes('audio') && (obj.url || obj.mediaKey || obj.directPath)) {
+    return obj
+  }
+  for (const val of Object.values(obj)) {
+    if (val && typeof val === 'object') {
+      const found = deepFindAudio(val, depth + 1)
+      if (found) return found
     }
   }
+  return null
+}
 
-  const directSticker = raw?.stickerMessage || q?.msg?.stickerMessage || q?.message?.stickerMessage
-  if (directSticker?.audioMessage) {
-    return {
-      stickerMsg: directSticker,
-      audioMsg: directSticker.audioMessage
+function findAudioStickerData(q) {
+  if (!q) return null
+  const candidates = [
+    q.message,
+    q.msg,
+    q.fakeObj?.message,
+    q
+  ].filter(Boolean).map(unwrapMessage)
+
+  for (const raw of candidates) {
+    const fromAudioSticker = raw?.audioStickerMessage?.message?.stickerMessage
+    if (fromAudioSticker) {
+      return {
+        stickerMsg: fromAudioSticker,
+        audioMsg: fromAudioSticker.audioMessage || raw?.audioStickerMessage?.audioMessage || deepFindAudio(raw)
+      }
+    }
+
+    const directSticker = raw?.stickerMessage
+    if (directSticker) {
+      const audioMsg = directSticker.audioMessage || deepFindAudio(raw)
+      if (audioMsg) {
+        return {
+          stickerMsg: directSticker,
+          audioMsg
+        }
+      }
+    }
+
+    const anyAudio = deepFindAudio(raw)
+    if (anyAudio) {
+      return {
+        stickerMsg: raw?.stickerMessage || null,
+        audioMsg: anyAudio
+      }
     }
   }
 
@@ -102,7 +141,7 @@ async function downloadStickerBuffer(conn, q, audioParts) {
   return null
 }
 
-async function downloadAudioBuffer(conn, audioMsg) {
+async function downloadAudioBuffer(conn, q, audioMsg) {
   if (!audioMsg) return null
 
   if (typeof conn?.downloadContentFromMessage === 'function') {
@@ -117,7 +156,7 @@ async function downloadAudioBuffer(conn, audioMsg) {
 
   if (typeof conn?.downloadMediaMessage === 'function') {
     try {
-      const b = await conn.downloadMediaMessage({ key: {}, message: { audioMessage: audioMsg } }, 'buffer')
+      const b = await conn.downloadMediaMessage({ key: q?.key || {}, message: { audioMessage: audioMsg } }, 'buffer')
       if (Buffer.isBuffer(b) && b.length > 100) return b
     } catch {}
   }
@@ -128,7 +167,13 @@ async function downloadAudioBuffer(conn, audioMsg) {
 let handler = async (m, { conn, text }) => {
   if (!m.quoted) throw '👀┇لازم ترد على الاستيكر اللي عايز تضيف عليه اسم الباكدج يامعلم!┇😎'
 
+  console.log('[حقوق] quoted mtype:', m.quoted.mtype, '| keys:', Object.keys(m.quoted || {}))
+  console.log('[حقوق] quoted.msg keys:', Object.keys(m.quoted.msg || {}))
+  console.log('[حقوق] quoted.message keys:', Object.keys(m.quoted.message || {}))
+
   const audioParts = findAudioStickerData(m.quoted)
+  console.log('[حقوق] audioParts found:', Boolean(audioParts), '| has audioMsg:', Boolean(audioParts?.audioMsg))
+
   if (!isAnySticker(m.quoted)) {
     throw '👀┇يا نجم، لازم ترد على استيكر عشان نضيف الاسم!┇😅'
   }
@@ -147,7 +192,7 @@ let handler = async (m, { conn, text }) => {
   }
 
   if (audioParts?.audioMsg) {
-    const rawAudio = await downloadAudioBuffer(conn, audioParts.audioMsg)
+    const rawAudio = await downloadAudioBuffer(conn, m.quoted, audioParts.audioMsg)
     if (!rawAudio) {
       throw '📥┇تعذر تحميل الصوت المدمج مع الاستيكر!┇🚨'
     }
