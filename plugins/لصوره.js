@@ -2,18 +2,110 @@
 //   .لصوره   → ستيكر (عادي أو بصوت) → صورة عادية
 //   .لفيديو  → ستيكر متحرك → فيديو | ستيكر بصوت → فيديو بصوت
 
+import { createHash } from 'crypto'
 import { writeFileSync, readFileSync, unlinkSync, existsSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import sharp from 'sharp'
-import { downloadContentFromMessage } from '@whiskeysockets/baileys'
+import { proto, downloadContentFromMessage } from '@whiskeysockets/baileys'
 
 const execFileAsync = promisify(execFile)
 const FFMPEG = existsSync('/root/.nix-profile/bin/ffmpeg') ? '/root/.nix-profile/bin/ffmpeg' : 'ffmpeg'
 const ff = (args) => execFileAsync(FFMPEG, ['-y', ...args], { maxBuffer: 16 * 1024 * 1024, timeout: 120000 })
 const EVEN = 'scale=trunc(iw/2)*2:trunc(ih/2)*2'
+
+/* ---------- كاش ستيكرات الصوت (حقل 134) ---------- */
+const TAG_134 = Buffer.from([0xb2, 0x08])
+if (!global.__audioStickerCache) global.__audioStickerCache = new Map()
+const ASC = global.__audioStickerCache
+
+function readVarint(buf, pos) {
+  let result = 0, shift = 0
+  while (pos < buf.length) {
+    const b = buf[pos++]
+    result += (b & 0x7f) * 2 ** shift
+    if (!(b & 0x80)) return [result, pos]
+    shift += 7
+    if (shift > 49) break
+  }
+  throw new Error('varint')
+}
+
+function scanFields(buf) {
+  const out = []
+  let pos = 0
+  while (pos < buf.length) {
+    const start = pos
+    let tag; [tag, pos] = readVarint(buf, pos)
+    const num = Math.floor(tag / 8), wt = tag & 7
+    let data = null
+    if (wt === 0) { [, pos] = readVarint(buf, pos) }
+    else if (wt === 1) pos += 8
+    else if (wt === 5) pos += 4
+    else if (wt === 2) { let len; [len, pos] = readVarint(buf, pos); data = buf.subarray(pos, pos + len); pos += len }
+    else throw new Error('wiretype')
+    if (pos > buf.length) throw new Error('overflow')
+    out.push({ num, wt, start, end: pos, data })
+  }
+  return out
+}
+
+function splitAudioSticker(raw134) {
+  const future = scanFields(raw134).find(f => f.num === 1 && f.data)
+  const inner = future && scanFields(future.data).find(f => f.num === 26 && f.data)
+  if (!inner) return null
+  let audio = null
+  const parts = []
+  for (const f of scanFields(inner.data)) {
+    if (f.num === 26 && f.wt === 2) { audio = f.data; continue }
+    parts.push(inner.data.subarray(f.start, f.end))
+  }
+  return { sticker: Buffer.concat(parts), audio }
+}
+
+function shaKey(v) {
+  if (!v) return null
+  if (typeof v === 'string') {
+    if (/^[0-9a-f]{64}$/i.test(v)) return v.toLowerCase()
+    try { return Buffer.from(v, 'base64').toString('hex') } catch { return v }
+  }
+  try { return Buffer.from(v).toString('hex') } catch { return null }
+}
+
+function cachePut(key, audioMsg) {
+  if (!key || !audioMsg) return
+  ASC.set(key, audioMsg)
+  if (ASC.size > 300) ASC.delete(ASC.keys().next().value)
+}
+
+if (!proto.Message.__audioCapturePatched) {
+  const _dec = proto.Message.decode
+  proto.Message.decode = function (reader, length) {
+    const msg = _dec.call(this, reader, length)
+    try {
+      let raw
+      if (reader && reader.buf) {
+        const end = length === undefined ? reader.len : reader.pos
+        const start = length === undefined ? 0 : Math.max(0, end - length)
+        raw = reader.buf.subarray(start, end)
+      } else if (reader instanceof Uint8Array) raw = reader
+      if (raw && Buffer.from(raw.buffer, raw.byteOffset, raw.length).includes(TAG_134)) {
+        const f = scanFields(Buffer.from(raw)).find(x => x.num === 134 && x.data)
+        const parts = f && splitAudioSticker(f.data)
+        if (parts?.audio) {
+          const audioMsg = proto.Message.AudioMessage.decode(parts.audio)
+          const st = proto.Message.StickerMessage.decode(parts.sticker)
+          cachePut(shaKey(st.fileSha256) || shaKey(st.fileEncSha256), audioMsg)
+          Object.defineProperty(msg, '__audioMsg', { value: audioMsg, enumerable: false, configurable: true })
+        }
+      }
+    } catch {}
+    return msg
+  }
+  proto.Message.__audioCapturePatched = true
+}
 
 /* ---------- ستيكر بصوت (audioStickerMessage) ---------- */
 function rawQuoted(m) {
@@ -31,17 +123,43 @@ function deepFind(obj, key, depth = 0) {
   return null
 }
 
-function getAudioSticker(m) {
+function findCachedAudio(q, stickerBuf = null) {
+  const direct = q?.msg?.__audioMsg || q?.__audioMsg || q?.fakeObj?.message?.__audioMsg
+  if (direct) return direct
+
+  const m = q?.msg || q || {}
+  for (const k of [m.fileSha256, q?.fileSha256, m.fileEncSha256, q?.fileEncSha256]) {
+    const a = ASC.get(shaKey(k))
+    if (a) return a
+  }
+
+  if (Buffer.isBuffer(stickerBuf) && stickerBuf.length) {
+    const hashHex = createHash('sha256').update(stickerBuf).digest('hex')
+    const a = ASC.get(hashHex)
+    if (a) return a
+  }
+
+  return null
+}
+
+function getAudioSticker(m, stickerBuf = null) {
   const q = m.quoted
-  // مفيش q نفسه (كبير وفيه مراجع دائرية)
   const cands = [rawQuoted(m), q?.fakeObj?.message, q?.message, q?.msg].filter(Boolean)
   for (const c of cands) {
     const wrapper = deepFind(c, 'audioStickerMessage')
     const root = wrapper || c
     const sticker = deepFind(root, 'stickerMessage') || (root.audioMessage ? root : null)
     const audio = sticker?.audioMessage || deepFind(root, 'audioMessage')
-    if (sticker && audio && (audio.mediaKey || audio.directPath || audio.url)) return { sticker, audio }
+    if (audio && (audio.mediaKey || audio.directPath || audio.url)) {
+      return { sticker: sticker || null, audio }
+    }
   }
+
+  const cachedAudio = findCachedAudio(q, stickerBuf)
+  if (cachedAudio) {
+    return { sticker: null, audio: cachedAudio }
+  }
+
   return null
 }
 
@@ -84,17 +202,11 @@ let handler = async (m, { conn, command }) => {
   if (!quoted) return m.reply('⚠️ ريبلاي على ستيكر!')
 
   const cmd = String(command || '').toLowerCase()
-  const audioSticker = getAudioSticker(m)
+  const initialAudioSticker = getAudioSticker(m)
 
   const mime = quoted.mimetype || ''
-  const isSticker = audioSticker || mime === 'image/webp' || quoted.mediaType === 'sticker' || quoted.mtype === 'stickerMessage'
+  const isSticker = initialAudioSticker || mime === 'image/webp' || quoted.mediaType === 'sticker' || quoted.mtype === 'stickerMessage'
   if (!isSticker) return m.reply('⚠️ ريبلاي على ستيكر فقط!')
-
-  if (!audioSticker && cmd === 'لفيديو') {
-    try {
-      console.log('[StickerConverter] مفيش صوت — raw keys:', Object.keys(rawQuoted(m) || {}), '| msg keys:', Object.keys(m.quoted?.msg || {}))
-    } catch {}
-  }
 
   await m.react('⏳')
 
@@ -103,8 +215,18 @@ let handler = async (m, { conn, command }) => {
   const tmp = (name, ext) => { const p = join(tmpdir(), `${name}_${ts}.${ext}`); tmpFiles.push(p); return p }
 
   try {
-    const buffer = audioSticker ? await dl(audioSticker.sticker, 'sticker') : await quoted.download()
+    const buffer = initialAudioSticker?.sticker
+      ? await dl(initialAudioSticker.sticker, 'sticker')
+      : await quoted.download()
     if (!buffer || buffer.length < 100) throw new Error('تعذر تحميل الستيكر')
+
+    const audioSticker = initialAudioSticker?.audio ? initialAudioSticker : getAudioSticker(m, buffer)
+
+    if (!audioSticker?.audio && cmd === 'لفيديو') {
+      try {
+        console.log('[StickerConverter] مفيش صوت — raw keys:', Object.keys(rawQuoted(m) || {}), '| msg keys:', Object.keys(m.quoted?.msg || {}))
+      } catch {}
+    }
 
     /* ===== لصوره ===== */
     if (cmd === 'لصوره') {
@@ -114,7 +236,7 @@ let handler = async (m, { conn, command }) => {
     } else if (cmd === 'لفيديو') {
       const tmpOut = tmp('out', 'mp4')
 
-      if (audioSticker) {
+      if (audioSticker?.audio) {
         // ستيكر بصوت → فيديو بصوت
         const audioBuf = await dl(audioSticker.audio, 'audio')
         const tmpAudio = tmp('audio', 'ogg')
