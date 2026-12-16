@@ -1,6 +1,6 @@
 // plugins/ستيكر-تحويل.js
 //   .لصوره   → ستيكر (عادي أو بصوت) → صورة عادية
-//   .لفيديو  → ستيكر متحرك → فيديو | ستيكر بصوت → فيديو بصوت
+//   .لفيديو  → ستيكر متحرك → فيديو | ستيكر بصوت → فيديو بصوت (نسخة سريعة)
 
 import { createHash } from 'crypto'
 import { writeFileSync, readFileSync, unlinkSync, existsSync } from 'fs'
@@ -13,8 +13,9 @@ import { proto, downloadContentFromMessage } from '@whiskeysockets/baileys'
 
 const execFileAsync = promisify(execFile)
 const FFMPEG = existsSync('/root/.nix-profile/bin/ffmpeg') ? '/root/.nix-profile/bin/ffmpeg' : 'ffmpeg'
-const ff = (args) => execFileAsync(FFMPEG, ['-y', ...args], { maxBuffer: 16 * 1024 * 1024, timeout: 120000 })
+const ff = (args) => execFileAsync(FFMPEG, ['-y', '-threads', '0', ...args], { maxBuffer: 16 * 1024 * 1024, timeout: 60000 })
 const EVEN = 'scale=trunc(iw/2)*2:trunc(ih/2)*2'
+const MAX_AUDIO_SEC = Number(process.env.STICKER_TO_VIDEO_MAX_SEC) || 25
 
 /* ---------- كاش ستيكرات الصوت (حقل 134) ---------- */
 const TAG_134 = Buffer.from([0xb2, 0x08])
@@ -163,7 +164,6 @@ function getAudioSticker(m, stickerBuf = null) {
   return null
 }
 
-// لو الـ mediaKey جاي نص base64 نحوله Buffer
 const fixMedia = (msg) => {
   const o = { ...msg }
   for (const k of ['mediaKey', 'fileSha256', 'fileEncSha256']) {
@@ -179,7 +179,7 @@ async function dl(msg, type) {
   return Buffer.concat(chunks)
 }
 
-/* ---------- فريمات الستيكر المتحرك ---------- */
+/* ---------- استخراج سريع لفريمات الستيكر المتحرك ---------- */
 async function extractFrames(buffer, ts, tmpFiles) {
   const metadata = await sharp(buffer, { animated: true }).metadata()
   const pages = metadata.pages || 1
@@ -187,13 +187,16 @@ async function extractFrames(buffer, ts, tmpFiles) {
 
   const delays = Array.isArray(metadata.delay) ? metadata.delay.filter(Boolean) : []
   const avg = delays.length ? delays.reduce((a, b) => a + b, 0) / delays.length : 100
-  const fps = Math.max(1, Math.min(30, Math.round(1000 / avg)))
+  const fps = Math.max(5, Math.min(24, Math.round(1000 / avg)))
 
-  for (let i = 0; i < pages; i++) {
-    const framePath = join(tmpdir(), `frame_${ts}_${String(i).padStart(4, '0')}.png`)
-    await sharp(buffer, { page: i }).png().toFile(framePath)
-    tmpFiles.push(framePath)
-  }
+  await Promise.all(
+    Array.from({ length: pages }, (_, i) => {
+      const framePath = join(tmpdir(), `frame_${ts}_${String(i).padStart(4, '0')}.png`)
+      tmpFiles.push(framePath)
+      return sharp(buffer, { page: i }).png({ compressionLevel: 1 }).toFile(framePath)
+    })
+  )
+
   return { fps, pattern: join(tmpdir(), `frame_${ts}_%04d.png`) }
 }
 
@@ -222,47 +225,47 @@ let handler = async (m, { conn, command }) => {
 
     const audioSticker = initialAudioSticker?.audio ? initialAudioSticker : getAudioSticker(m, buffer)
 
-    if (!audioSticker?.audio && cmd === 'لفيديو') {
-      try {
-        console.log('[StickerConverter] مفيش صوت — raw keys:', Object.keys(rawQuoted(m) || {}), '| msg keys:', Object.keys(m.quoted?.msg || {}))
-      } catch {}
-    }
-
     /* ===== لصوره ===== */
     if (cmd === 'لصوره') {
-      const img = await sharp(buffer).png().toBuffer()
+      const img = await sharp(buffer).png({ compressionLevel: 2 }).toBuffer()
       await conn.sendMessage(m.chat, { image: img, caption: '🖼️ تم تحويل الستيكر لصورة!' }, { quoted: m })
     /* ===== لفيديو ===== */
     } else if (cmd === 'لفيديو') {
       const tmpOut = tmp('out', 'mp4')
 
       if (audioSticker?.audio) {
-        // ستيكر بصوت → فيديو بصوت
         const audioBuf = await dl(audioSticker.audio, 'audio')
         const tmpAudio = tmp('audio', 'ogg')
         writeFileSync(tmpAudio, audioBuf)
 
         const anim = await extractFrames(buffer, ts, tmpFiles)
         if (anim) {
-          // متحرك: نعمل فيديو صامت ونكرره على مدة الصوت
           const silent = tmp('silent', 'mp4')
-          await ff(['-framerate', String(anim.fps), '-i', anim.pattern, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-vf', EVEN, silent])
+          await ff([
+            '-framerate', String(anim.fps), '-i', anim.pattern,
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '27',
+            '-pix_fmt', 'yuv420p', '-vf', EVEN, silent
+          ])
           await ff([
             '-stream_loop', '-1', '-i', silent, '-i', tmpAudio,
-            '-map', '0:v', '-map', '1:a', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k',
+            '-t', String(MAX_AUDIO_SEC),
+            '-map', '0:v', '-map', '1:a',
+            '-c:v', 'copy', '-c:a', 'aac', '-b:a', '96k', '-ar', '44100',
             '-shortest', '-movflags', '+faststart', tmpOut
           ])
         } else {
-          // ثابت: صورة ثابتة طول مدة الصوت
           const tmpImg = tmp('still', 'png')
           await sharp(buffer)
             .resize(512, 512, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 1 } })
             .flatten({ background: '#000000' })
-            .png().toFile(tmpImg)
+            .png({ compressionLevel: 1 }).toFile(tmpImg)
           await ff([
-            '-loop', '1', '-framerate', '25', '-i', tmpImg, '-i', tmpAudio,
-            '-c:v', 'libx264', '-tune', 'stillimage', '-pix_fmt', 'yuv420p', '-vf', EVEN,
-            '-c:a', 'aac', '-b:a', '128k', '-shortest', '-movflags', '+faststart', tmpOut
+            '-loop', '1', '-framerate', '15', '-i', tmpImg, '-i', tmpAudio,
+            '-t', String(MAX_AUDIO_SEC),
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'stillimage', '-crf', '27',
+            '-pix_fmt', 'yuv420p', '-vf', EVEN,
+            '-c:a', 'aac', '-b:a', '96k', '-ar', '44100',
+            '-shortest', '-movflags', '+faststart', tmpOut
           ])
         }
 
@@ -272,11 +275,14 @@ let handler = async (m, { conn, command }) => {
         }, { quoted: m })
 
       } else {
-        // ستيكر متحرك عادي → فيديو
         const anim = await extractFrames(buffer, ts, tmpFiles)
         if (!anim) return m.reply('⚠️ الستيكر ده مش متحرك!')
 
-        await ff(['-framerate', String(anim.fps), '-i', anim.pattern, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-vf', EVEN, '-movflags', '+faststart', tmpOut])
+        await ff([
+          '-framerate', String(anim.fps), '-i', anim.pattern,
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '27',
+          '-pix_fmt', 'yuv420p', '-vf', EVEN, '-movflags', '+faststart', tmpOut
+        ])
         await conn.sendMessage(m.chat, {
           video: readFileSync(tmpOut), mimetype: 'video/mp4',
           caption: '🎥 تم تحويل الستيكر لفيديو!'
