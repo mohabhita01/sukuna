@@ -34,7 +34,7 @@ function buildAudioStickerPayload(stickerMsg, audioMsg) {
 
 function unwrapMessage(msg) {
   let x = msg || {}
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 6; i++) {
     const inner =
       x.ephemeralMessage?.message ||
       x.viewOnceMessage?.message ||
@@ -47,58 +47,101 @@ function unwrapMessage(msg) {
   return x
 }
 
-function extractAudioStickerParts(q) {
-  const raw = unwrapMessage(q?.message || q?.msg || {})
-  const audioSticker = raw?.audioStickerMessage?.message?.stickerMessage
-  if (audioSticker?.audioMessage) {
-    return { stickerMsg: audioSticker, audioMsg: audioSticker.audioMessage }
+function findAudioStickerData(q) {
+  const raw = unwrapMessage(q?.message || q?.msg || q?.fakeObj?.message || {})
+  const fromAudioSticker = raw?.audioStickerMessage?.message?.stickerMessage
+  if (fromAudioSticker) {
+    return {
+      stickerMsg: fromAudioSticker,
+      audioMsg: fromAudioSticker.audioMessage || raw?.audioStickerMessage?.audioMessage || null
+    }
   }
-  const directSticker = raw?.stickerMessage || q?.msg?.stickerMessage
+
+  const directSticker = raw?.stickerMessage || q?.msg?.stickerMessage || q?.message?.stickerMessage
   if (directSticker?.audioMessage) {
-    return { stickerMsg: directSticker, audioMsg: directSticker.audioMessage }
+    return {
+      stickerMsg: directSticker,
+      audioMsg: directSticker.audioMessage
+    }
   }
+
+  return null
+}
+
+function isAnySticker(q) {
+  if (!q) return false
+  if (findAudioStickerData(q)) return true
+  const raw = unwrapMessage(q?.message || q?.msg || {})
+  const mime = String(q.mimetype || q.msg?.mimetype || raw?.stickerMessage?.mimetype || '').toLowerCase()
+  return (
+    q.mtype === 'stickerMessage' ||
+    q.mtype === 'audioStickerMessage' ||
+    Boolean(q.msg?.stickerMessage) ||
+    Boolean(raw?.stickerMessage) ||
+    mime.includes('webp')
+  )
+}
+
+async function downloadStickerBuffer(conn, q, audioParts) {
+  if (typeof q?.download === 'function') {
+    try {
+      const b = await q.download()
+      if (Buffer.isBuffer(b) && b.length > 100) return b
+    } catch {}
+  }
+
+  const sm = audioParts?.stickerMsg
+  if (sm && typeof conn?.downloadContentFromMessage === 'function') {
+    const stream = await conn.downloadContentFromMessage(sm, 'sticker')
+    const chunks = []
+    for await (const chunk of stream) chunks.push(chunk)
+    const b = Buffer.concat(chunks)
+    if (b.length > 100) return b
+  }
+
   return null
 }
 
 async function downloadAudioBuffer(conn, audioMsg) {
-  const mediaObj = { audioMessage: audioMsg }
-  if (typeof conn?.downloadMediaMessage === 'function') {
-    const buf = await conn.downloadMediaMessage(mediaObj, 'buffer')
-    if (Buffer.isBuffer(buf) && buf.length) return buf
-  }
+  if (!audioMsg) return null
+
   if (typeof conn?.downloadContentFromMessage === 'function') {
-    const stream = await conn.downloadContentFromMessage(audioMsg, 'audio')
-    const chunks = []
-    for await (const chunk of stream) chunks.push(chunk)
-    const buf = Buffer.concat(chunks)
-    if (buf.length) return buf
+    try {
+      const stream = await conn.downloadContentFromMessage(audioMsg, 'audio')
+      const chunks = []
+      for await (const chunk of stream) chunks.push(chunk)
+      const b = Buffer.concat(chunks)
+      if (b.length > 100) return b
+    } catch {}
   }
+
+  if (typeof conn?.downloadMediaMessage === 'function') {
+    try {
+      const b = await conn.downloadMediaMessage({ key: {}, message: { audioMessage: audioMsg } }, 'buffer')
+      if (Buffer.isBuffer(b) && b.length > 100) return b
+    } catch {}
+  }
+
   return null
 }
 
 let handler = async (m, { conn, text }) => {
   if (!m.quoted) throw '👀┇لازم ترد على الاستيكر اللي عايز تضيف عليه اسم الباكدج يامعلم!┇😎'
 
+  const audioParts = findAudioStickerData(m.quoted)
+  if (!isAnySticker(m.quoted)) {
+    throw '👀┇يا نجم، لازم ترد على استيكر عشان نضيف الاسم!┇😅'
+  }
+
   let [packname, ...author] = String(text || '').split('|')
   author = (author || []).join('|')
   packname = (packname || '').trim()
   author = (author || '').trim()
 
-  const audioParts = extractAudioStickerParts(m.quoted)
-  const mime = m.quoted.mimetype || m.quoted.msg?.mimetype || ''
-  const hasSticker =
-    Boolean(audioParts) ||
-    m.quoted.mtype === 'stickerMessage' ||
-    Boolean(m.quoted.msg?.stickerMessage) ||
-    Boolean(unwrapMessage(m.quoted.message)?.stickerMessage) ||
-    /webp/.test(mime)
+  const img = await downloadStickerBuffer(conn, m.quoted, audioParts)
+  if (!img) throw '📥┇فيه حاجة مش مزبوطة.. حاول تنزل الاستيكر تاني!┇🚨'
 
-  if (!hasSticker) throw '👀┇يا نجم، لازم ترد على استيكر عشان نضيف الاسم!┇😅'
-
-  let img = await m.quoted.download()
-  if (!img || !Buffer.isBuffer(img)) throw '📥┇فيه حاجة مش مزبوطة.. حاول تنزل الاستيكر تاني!┇🚨'
-
-  let stiker = await addExif(img, packname, author)
+  const stiker = await addExif(img, packname, author)
   if (!stiker || !Buffer.isBuffer(stiker)) {
     throw '😔┇حصلت غلطة! تأكد انك رديت على استيكر وضفت اسم الباكدج ياعم!┇🚨'
   }
@@ -113,6 +156,7 @@ let handler = async (m, { conn, text }) => {
       { sticker: stiker },
       { upload: conn.waUploadToServer }
     )
+
     const audioMedia = await prepareWAMessageMedia(
       {
         audio: rawAudio,
