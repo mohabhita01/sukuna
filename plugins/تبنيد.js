@@ -9,16 +9,45 @@ const { jidNormalizedUser } = pkg;
 const OWNERS = ['201036547166', '201016855501', '201066036607'];
 const numOf = (jid = '') => String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
 
+function collectSenderCandidates(m, conn) {
+  const candidates = [
+    m?.sender,
+    m?.key?.participant,
+    m?.participant,
+    m?.key?.participantAlt,
+    m?.key?.remoteJidAlt,
+    conn?.decodeJid?.(m?.sender),
+    conn?.decodeJid?.(m?.key?.participant),
+  ].filter(Boolean);
+  return candidates;
+}
+
 function isOwner(m, conn) {
-  const extra = (global.owner || []).map(o => numOf(Array.isArray(o) ? o[0] : o));
-  const botNum = numOf(conn?.user?.id || conn?.user?.jid || '');
-  const senderNum = numOf(m?.sender || m?.key?.participant || m?.chat || '');
-  return Boolean(
-    m?.fromMe ||
-    OWNERS.includes(senderNum) ||
-    extra.includes(senderNum) ||
-    (botNum && senderNum === botNum)
-  );
+  if (m?.fromMe || m?.key?.fromMe) return true;
+
+  const ownerNums = new Set([
+    ...OWNERS.map(numOf),
+    ...(global.owner || []).map(o => numOf(Array.isArray(o) ? o[0] : o)),
+    numOf(conn?.user?.id || ''),
+    numOf(conn?.user?.jid || ''),
+    numOf(conn?.user?.lid || ''),
+  ].filter(Boolean));
+
+  const ownerJids = new Set([
+    ...(global.owner || []).map(o => String(Array.isArray(o) ? o[0] : o).trim().toLowerCase()),
+    String(conn?.user?.id || '').toLowerCase(),
+    String(conn?.user?.jid || '').toLowerCase(),
+    String(conn?.user?.lid || '').toLowerCase(),
+  ].filter(Boolean));
+
+  for (const cand of collectSenderCandidates(m, conn)) {
+    const low = String(cand).trim().toLowerCase();
+    const digits = numOf(cand);
+    if (ownerJids.has(low)) return true;
+    if (digits && ownerNums.has(digits)) return true;
+  }
+
+  return false;
 }
 
 // ✅ دالة تحضير الرسالة
@@ -133,6 +162,12 @@ let handler = async (m, { conn, args, usedPrefix, command }) => {
   const msg = m
 
   if (!isOwner(msg, sock)) {
+    console.warn('[زود] محاولة غير مصرح بها:', {
+      sender: msg?.sender,
+      participant: msg?.key?.participant,
+      remoteJid: msg?.key?.remoteJid,
+      command
+    })
     return sock.sendMessage(msg.chat, {
       text: "❌ هذا الأمر مخصص للمطور فقط!"
     }, { quoted: msg }).catch(() => {})
@@ -202,6 +237,8 @@ let handler = async (m, { conn, args, usedPrefix, command }) => {
 
 handler.help = ["زود — إضافة قائمة أرقام محددة للمجموعة في صمت تام"]
 handler.tags = ['owner']
+handler.owner = true
+handler.rowner = true
 handler.command = ["زود", "اضافه", "add-silent", "zood"]
 
 export default handler
