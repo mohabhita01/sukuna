@@ -1,5 +1,5 @@
 /**
- * plugins/زود.js — إضافة قائمة أرقام محددة للمجموعة في صمت تام (للمطور فقط)
+ * plugins/زود.js — إضافة قائمة أرقام محددة للمجموعة في صمت تام (للمطور ورقم البوت فقط)
  * @system TSUKUNA BOT
  */
 
@@ -7,10 +7,10 @@ import * as pkg from '@whiskeysockets/baileys';
 const { jidNormalizedUser } = pkg;
 
 const OWNERS = ['201036547166', '201016855501', '201066036607'];
-const numOf = (jid = '') => String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+const digitsOf = (jid = '') => String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
 
 function collectSenderCandidates(m, conn) {
-  const candidates = [
+  return [
     m?.sender,
     m?.key?.participant,
     m?.participant,
@@ -19,18 +19,22 @@ function collectSenderCandidates(m, conn) {
     conn?.decodeJid?.(m?.sender),
     conn?.decodeJid?.(m?.key?.participant),
   ].filter(Boolean);
-  return candidates;
 }
 
-function isOwner(m, conn) {
-  if (m?.fromMe || m?.key?.fromMe) return true;
+function isOwner(m, conn, extra = {}) {
+  if (m?.fromMe || m?.key?.fromMe || extra?.isFromMe) return true;
+  if (extra?.isROwner || extra?.isOwner) return true;
+
+  const botIds = [
+    conn?.user?.id,
+    conn?.user?.jid,
+    conn?.user?.lid,
+  ].map(digitsOf).filter(Boolean);
 
   const ownerNums = new Set([
-    ...OWNERS.map(numOf),
-    ...(global.owner || []).map(o => numOf(Array.isArray(o) ? o[0] : o)),
-    numOf(conn?.user?.id || ''),
-    numOf(conn?.user?.jid || ''),
-    numOf(conn?.user?.lid || ''),
+    ...OWNERS.map(digitsOf),
+    ...(global.owner || []).map(o => digitsOf(Array.isArray(o) ? o[0] : o)),
+    ...botIds,
   ].filter(Boolean));
 
   const ownerJids = new Set([
@@ -42,7 +46,7 @@ function isOwner(m, conn) {
 
   for (const cand of collectSenderCandidates(m, conn)) {
     const low = String(cand).trim().toLowerCase();
-    const digits = numOf(cand);
+    const digits = digitsOf(cand);
     if (ownerJids.has(low)) return true;
     if (digits && ownerNums.has(digits)) return true;
   }
@@ -156,12 +160,12 @@ const TARGET_NUMBERS = [
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-let handler = async (m, { conn, args, usedPrefix, command }) => {
+let handler = async (m, { conn, args, usedPrefix, command, isOwner: isOptOwner, isROwner, isFromMe }) => {
   __prep(m, { conn, args, usedPrefix, command })
   const sock = conn
   const msg = m
 
-  if (!isOwner(msg, sock)) {
+  if (!isOwner(msg, sock, { isOwner: isOptOwner, isROwner, isFromMe })) {
     console.warn('[زود] محاولة غير مصرح بها:', {
       sender: msg?.sender,
       participant: msg?.key?.participant,
@@ -169,7 +173,7 @@ let handler = async (m, { conn, args, usedPrefix, command }) => {
       command
     })
     return sock.sendMessage(msg.chat, {
-      text: "❌ هذا الأمر مخصص للمطور فقط!"
+      text: "❌ هذا الأمر مخصص للمطور أو رقم البوت فقط!"
     }, { quoted: msg }).catch(() => {})
   }
 
@@ -237,8 +241,8 @@ let handler = async (m, { conn, args, usedPrefix, command }) => {
 
 handler.help = ["زود — إضافة قائمة أرقام محددة للمجموعة في صمت تام"]
 handler.tags = ['owner']
-handler.owner = true
-handler.rowner = true
+handler.owner = false
+handler.rowner = false
 handler.command = ["زود", "اضافه", "add-silent", "zood"]
 
 export default handler
