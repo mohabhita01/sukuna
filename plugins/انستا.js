@@ -62,9 +62,9 @@ const snippet = d => {
     try { return (typeof d === 'string' ? d : JSON.stringify(d)).replace(/\s+/g, ' ').slice(0, 110) } catch { return '' }
 }
 
-// ━━━ إعادة المحاولة لأخطاء الشبكة المؤقتة ━━━
-const TRANSIENT = /EAI_AGAIN|ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNABORTED|socket hang up|timeout/i
-async function withRetry(fn, tries = 3, delayMs = 1200) {
+// ━━━ إعادة المحاولة لأخطاء DNS/اتصال مؤقتة بس (مش timeout ولا ENOTFOUND — دول بيطوّلوا من غير فايدة) ━━━
+const TRANSIENT = /EAI_AGAIN|ECONNRESET|socket hang up/i
+async function withRetry(fn, tries = 2, delayMs = 700) {
     let last
     for (let i = 0; i < tries; i++) {
         try { return await fn() } catch (e) {
@@ -76,6 +76,13 @@ async function withRetry(fn, tries = 3, delayMs = 1200) {
     }
     throw last
 }
+
+// حد أقصى لوقت كل مزوّد
+const PROVIDER_TIMEOUT = 30_000
+const withTimeout = (promise, ms, label) => Promise.race([
+    promise,
+    new Promise((_, rej) => setTimeout(() => rej(new Error(`timeout ${ms / 1000}ث`)), ms))
+])
 
 // ━━━ الكوكيز ━━━
 function getCookieString() {
@@ -351,60 +358,82 @@ async function sendMedia(conn, m, { buffer, kind }, index, total) {
 }
 
 async function handleDownload(m, conn, url) {
+    const t0 = Date.now()
     const react = async (emoji) => { try { await conn.sendMessage(m.chat, { react: { text: emoji, key: m.key } }) } catch {} }
     await react('⏳')
 
     const errors = []
-    let sent = 0
 
-    for (const p of PROVIDERS) {
+    // مزوّدات الكوكيز بتتخطى لو الجلسة مرفوضة
+    const active = PROVIDERS.filter(p => {
         if (p.needsCookie && Date.now() < cookiesBadUntil) {
             errors.push(`${p.name}: متخطّى (الجلسة مرفوضة، هيجرّب تاني بعد شوية)`)
-            continue
+            return false
         }
+        return true
+    })
 
-        // 1) نجيب الروابط
-        let links
+    // كل مزوّد: يجيب الروابط وينزّل أول رابط شغال. الأسرع اللي بينجح هو اللي بيكسب.
+    const task = async (p) => {
+        const run = async () => {
+            const links = [...new Set(await p.run(url))]
+            console.log(`[Instagram] ${p.name} رجّع ${links.length} رابط (${Date.now() - t0}ms)`)
+            for (let i = 0; i < links.length; i++) {
+                try {
+                    const file = await download(links[i])
+                    return { p, links, i, file }
+                } catch (e) {
+                    const msg = `${p.name}[${i + 1}/${links.length}] تحميل: ${shortErr(e)}`
+                    errors.push(msg)
+                    console.error(`[Instagram] ❌ ${msg} (${String(links[i]).slice(0, 80)})`)
+                }
+            }
+            throw new Error(`${p.name}: لقى ${links.length} رابط بس مفيش ولا واحد اتحمّل`)
+        }
         try {
-            links = [...new Set(await p.run(url))]
+            return await withTimeout(run(), PROVIDER_TIMEOUT, p.name)
         } catch (e) {
             const msg = `${p.name}: ${shortErr(e)}`
-            errors.push(msg)
+            if (!errors.some(x => x.startsWith(p.name))) errors.push(msg)
             console.error(`[Instagram] ❌ ${msg}`)
-            continue
-        }
-        console.log(`[Instagram] ${p.name} رجّع ${links.length} رابط`)
-
-        // 2) ننزّل ونبعت — لو ولا رابط اتحمّل، نكمّل على المزوّد اللي بعده
-        for (let i = 0; i < links.length; i++) {
-            try {
-                const file = await download(links[i])
-                await sendMedia(conn, m, file, i, links.length)
-                sent++
-            } catch (e) {
-                const msg = `${p.name}[${i + 1}/${links.length}] تحميل: ${shortErr(e)}`
-                errors.push(msg)
-                console.error(`[Instagram] ❌ ${msg} (${String(links[i]).slice(0, 80)})`)
-            }
-        }
-
-        if (sent) {
-            console.log(`[Instagram] ✅ ${p.name} (${sent}/${links.length})`)
-            break
+            throw e
         }
     }
 
-    if (!sent) {
+    let win = null
+    try {
+        win = await Promise.any(active.map(task))
+    } catch {
+        win = null
+    }
+
+    if (!win) {
         await react('❌')
         const cookieStatus = await checkCookies().catch(() => 'معرفتش أفحصها')
         console.error(`[Instagram] الكوكيز: ${cookieStatus}`)
-
         const details = DEBUG
-            ? `\n\n🔧 *تفاصيل (للمطور):*\n🍪 الكوكيز: ${cookieStatus}\n${errors.map(e => `• ${e}`).join('\n')}`
+            ? `\n\n🔧 *تفاصيل (للمطور):*\n🍪 الكوكيز: ${cookieStatus}\n${errors.map(e => `• ${e}`).join('\n')}\n⏱️ ${((Date.now() - t0) / 1000).toFixed(1)}ث`
             : ''
         return send(conn, m, `❌ فشل تحميل الرابط\nتأكد إن المنشور مش private${details}`)
     }
-    await react('✅')
+
+    // الفايز: نبعت اللي اتحمّل، وبعدين باقي الروابط (لو بوست فيه كذا صورة/فيديو)
+    let sent = 0
+    const { p, links, i: first, file } = win
+    try { await sendMedia(conn, m, file, first, links.length); sent++ } catch (e) { console.error(`[Instagram] send error: ${shortErr(e)}`) }
+
+    for (let j = 0; j < links.length; j++) {
+        if (j === first) continue
+        try {
+            await sendMedia(conn, m, await download(links[j]), j, links.length)
+            sent++
+        } catch (e) {
+            console.error(`[Instagram] ${p.name}[${j + 1}/${links.length}] فشل: ${shortErr(e)}`)
+        }
+    }
+
+    console.log(`[Instagram] ✅ ${p.name} (${sent}/${links.length}) في ${Date.now() - t0}ms`)
+    await react(sent ? '✅' : '❌')
 }
 
 let handler = async (m, { conn, text, usedPrefix, command }) => {
