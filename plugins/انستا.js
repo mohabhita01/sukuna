@@ -280,10 +280,97 @@ const viaEmbedMirror = async (url) => {
     throw new Error('لم يتم العثور على وسائط في المرايا البديلة')
 }
 
+// ━━━ صفحة الـ embed الرسمية بتاعة إنستجرام (من غير تسجيل دخول) ━━━
+const unesc = (x) => String(x).replace(/\\u0026/g, '&').replace(/\\u0025/g, '%').replace(/\\\//g, '/').replace(/\\"/g, '"').replace(/&amp;/g, '&')
+
+export function extractFromEmbed(html) {
+    const out = []
+
+    // 1) contextJSON → gql_data.shortcode_media (فيديو/صور/كاروسيل)
+    const ctx = String(html).match(/"contextJSON":"((?:\\.|[^"\\])*)"/)
+    if (ctx) {
+        try {
+            const json = JSON.parse(JSON.parse('"' + ctx[1] + '"'))
+            const sm = json?.gql_data?.shortcode_media || json?.shortcode_media
+            if (sm) {
+                const nodes = sm.edge_sidecar_to_children?.edges?.map(e => e.node) || [sm]
+                for (const n of nodes) out.push(n?.is_video ? n.video_url : n?.display_url)
+            }
+        } catch {}
+    }
+
+    // 2) بحث مباشر عن روابط الفيديو/الصورة في الـ JSON
+    if (!out.filter(Boolean).length) {
+        for (const m of String(html).matchAll(/"video_url":"([^"]+)"/g)) out.push(unesc(m[1]))
+        if (!out.filter(Boolean).length) for (const m of String(html).matchAll(/"display_url":"([^"]+)"/g)) out.push(unesc(m[1]))
+    }
+
+    // 3) وسوم HTML
+    if (!out.filter(Boolean).length) {
+        for (const m of String(html).matchAll(/<video[^>]+src="([^"]+)"/gi)) out.push(m[1].replace(/&amp;/g, '&'))
+        for (const m of String(html).matchAll(/class="EmbeddedMediaImage"[^>]+src="([^"]+)"/gi)) out.push(m[1].replace(/&amp;/g, '&'))
+    }
+
+    return [...new Set(out.filter(u => /^https?:\/\//i.test(u || '')))]
+}
+
+const viaEmbed = async (url) => {
+    const mm = parseIgUrl(url)
+    if (!mm) throw new Error('الرابط مش منشور/ريل')
+    const sc = mm[1]
+    const pages = [`https://www.instagram.com/p/${sc}/embed/captioned/`, `https://www.instagram.com/p/${sc}/embed/`]
+    let lastErr
+    for (const page of pages) {
+        try {
+            const r = await withRetry(() => axios.get(page, {
+                headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml,*/*', 'Accept-Language': 'en-US,en;q=0.9' },
+                httpsAgent: agent4,
+                timeout: 20000,
+                maxRedirects: 5
+            }))
+            const html = typeof r.data === 'string' ? r.data : ''
+            if (!html) throw new Error('رد فاضي')
+            const links = extractFromEmbed(html)
+            if (links.length) return links
+            lastErr = new Error('الصفحة اتفتحت بس من غير وسائط (غالباً المنشور private أو إنستجرام قفل الـ embed)')
+        } catch (e) { lastErr = e }
+    }
+    throw lastErr || new Error('embed: مفيش وسائط')
+}
+
+// ━━━ Cobalt (اختياري): سيرفر cobalt بتاعك أو أي نسخة متاحة ━━━
+// COBALT_API_URL=https://your-cobalt.up.railway.app   و (اختياري) COBALT_API_KEY=...
+const COBALT_URL = (process.env.COBALT_API_URL || '').trim().replace(/\/+$/, '')
+const COBALT_KEY = (process.env.COBALT_API_KEY || '').trim()
+
+const viaCobalt = async (url) => {
+    const r = await withRetry(() => axios.post(`${COBALT_URL}/`, { url, videoQuality: '720' }, {
+        headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            'User-Agent': UA,
+            ...(COBALT_KEY ? { Authorization: `Api-Key ${COBALT_KEY}` } : {})
+        },
+        httpsAgent: agent4,
+        timeout: 30000,
+        validateStatus: () => true
+    }))
+    const d = r.data
+    if (d?.status === 'error') throw new Error('cobalt: ' + (d.error?.code || snippet(d)))
+    if (d?.status === 'picker') {
+        const urls = (d.picker || []).map(x => x?.url).filter(Boolean)
+        if (urls.length) return urls
+    }
+    if (d?.url) return [d.url]
+    throw new Error(`cobalt: رد غير متوقع (HTTP ${r.status}) ${snippet(d)}`)
+}
+
 const PROVIDERS = [
     { name: 'ig-web', run: viaWeb, needsCookie: true },
     { name: 'ig-mobile', run: viaMobile, needsCookie: true },
     { name: 'yt-dlp', run: ytdlp, needsCookie: true },
+    { name: 'ig-embed', run: viaEmbed },
+    { name: 'cobalt', run: viaCobalt, enabled: () => !!COBALT_URL },
     { name: 'saveig', run: ajaxSearch('v3.saveig.app') },
     { name: 'snapinsta', run: ajaxSearch('snapinsta.app') },
     { name: 'mirror', run: viaEmbedMirror },
@@ -366,6 +453,7 @@ async function handleDownload(m, conn, url) {
 
     // مزوّدات الكوكيز بتتخطى لو الجلسة مرفوضة
     const active = PROVIDERS.filter(p => {
+        if (p.enabled && !p.enabled()) return false
         if (p.needsCookie && Date.now() < cookiesBadUntil) {
             errors.push(`${p.name}: متخطّى (الجلسة مرفوضة، هيجرّب تاني بعد شوية)`)
             return false
