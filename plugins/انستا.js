@@ -1,7 +1,11 @@
 // plugins/انستا.js
-// ✧ Instagram Downloader 🎬 (v7)
+// ✧ Instagram Downloader 🎬 (v8)
+// - لو مزوّد رجّع روابط بس تحميلها فشل → بيكمّل على المزوّد اللي بعده
+// - إعادة محاولة تلقائية لأخطاء الشبكة المؤقتة (EAI_AGAIN وغيرها) + IPv4
+// - مزوّدات الكوكيز بتتخطى 10 دقايق لو الجلسة مرفوضة (توفير وقت)
 
 import axios from 'axios'
+import https from 'https'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
@@ -14,7 +18,11 @@ const IG_APP_UA = 'Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; sa
 const IG_WEB_APP_ID = '936619743392459'
 const IG_MOBILE_APP_ID = '567067343352427'
 
+// IPv4 فقط: بيقلل مشاكل DNS/IPv6 المتقطعة على السيرفرات
+const agent4 = new https.Agent({ family: 4 })
+
 const send = (conn, m, text) => conn.sendMessage(m.chat, { text }, { quoted: m })
+const sleep = (ms) => new Promise(r => setTimeout(r, ms))
 
 const SKIP_KEYS = /thumb|preview|cover|avatar|profile|poster|icon|logo/i
 
@@ -54,6 +62,22 @@ const snippet = d => {
     try { return (typeof d === 'string' ? d : JSON.stringify(d)).replace(/\s+/g, ' ').slice(0, 110) } catch { return '' }
 }
 
+// ━━━ إعادة المحاولة لأخطاء الشبكة المؤقتة ━━━
+const TRANSIENT = /EAI_AGAIN|ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNABORTED|socket hang up|timeout/i
+async function withRetry(fn, tries = 3, delayMs = 1200) {
+    let last
+    for (let i = 0; i < tries; i++) {
+        try { return await fn() } catch (e) {
+            last = e
+            const why = `${e?.code || ''} ${e?.message || ''}`
+            if (i === tries - 1 || !TRANSIENT.test(why)) throw e
+            await sleep(delayMs * (i + 1))
+        }
+    }
+    throw last
+}
+
+// ━━━ الكوكيز ━━━
 function getCookieString() {
     const raw = (process.env.IG_COOKIES || '').trim()
     if (raw.includes('sessionid=')) return raw
@@ -70,6 +94,12 @@ function getCookieString() {
         if (p.length >= 7 && /instagram\.com$/i.test(p[0].replace(/^\./, ''))) pairs.push(`${p[5]}=${p[6]}`)
     }
     return pairs.join('; ')
+}
+
+const IMPORTANT_COOKIES = ['sessionid', 'csrftoken', 'ds_user_id', 'mid', 'ig_did', 'datr']
+function cookieSummary(cookie) {
+    const names = cookie.split(';').map(p => p.split('=')[0].trim()).filter(Boolean)
+    return { count: names.length, missing: IMPORTANT_COOKIES.filter(n => !names.includes(n)) }
 }
 
 function cookiesToNetscape(cookie) {
@@ -102,7 +132,7 @@ const webHeaders = (cookie, shortcode) => ({
     Referer: shortcode ? `https://www.instagram.com/p/${shortcode}/` : 'https://www.instagram.com/',
     Origin: 'https://www.instagram.com',
     'Accept-Language': 'en-US,en;q=0.9',
-    Accept: '*/*',
+    Accept: 'application/json, text/plain, */*',
     Cookie: cookie
 })
 
@@ -113,6 +143,24 @@ const mobileHeaders = (cookie) => ({
     Cookie: cookie,
     Accept: '*/*'
 })
+
+// ━━━ تصنيف رد إنستجرام (JSON أو HTML) ━━━
+const isHtml = (d) => typeof d === 'string' && /^\s*(<!doctype html|<html)/i.test(d)
+
+function classifyIg(data) {
+    if (isHtml(data)) return 'رجّع صفحة HTML (الجلسة مش مقبولة أو الـ IP محجوب)'
+    const msg = String(data?.message || data?.error_type || data?.error_title || '').toLowerCase()
+    if (/login_required|please log in/.test(msg)) return 'login_required (الجلسة مش مقبولة)'
+    if (/challenge|checkpoint/.test(msg)) return 'challenge/checkpoint (إنستجرام طالب تأكيد هوية)'
+    if (/feedback_required|spam/.test(msg)) return 'feedback_required (الحساب متقيّد مؤقتاً)'
+    if (/rate|wait|limit|too many/.test(msg)) return 'rate limit (طلبات كتير)'
+    if (/something went wrong/.test(msg)) return 'رفض عام "something went wrong"'
+    return snippet(data?.message || data)
+}
+
+// لو الجلسة اترفضت، نتخطى مزوّدات الكوكيز 10 دقايق
+let cookiesBadUntil = 0
+const markCookiesBad = () => { cookiesBadUntil = Date.now() + 10 * 60_000 }
 
 async function fetchMediaInfo(url, mode) {
     const cookie = getCookieString()
@@ -127,18 +175,19 @@ async function fetchMediaInfo(url, mode) {
 
     let r
     try {
-        r = await axios.get(endpoint, {
+        r = await withRetry(() => axios.get(endpoint, {
             headers: mode === 'web' ? webHeaders(cookie, mm[1]) : mobileHeaders(cookie),
+            httpsAgent: agent4,
             timeout: 25000
-        })
+        }))
     } catch (e) {
         const s = e.response?.status
-        if (s === 400 || s === 401 || s === 403) throw new Error(`HTTP ${s} — الكوكيز منتهية أو الحساب متقيّد`)
         if (s === 404) throw new Error('المنشور مش موجود أو private')
+        if (s === 400 || s === 401 || s === 403) { markCookiesBad(); throw new Error(`HTTP ${s} — ${classifyIg(e.response?.data)}`) }
         throw e
     }
 
-    if (r.data?.status === 'fail') throw new Error('IG رفض: ' + snippet(r.data.message || r.data))
+    if (isHtml(r.data) || r.data?.status === 'fail') { markCookiesBad(); throw new Error(classifyIg(r.data)) }
 
     const item = r.data?.items?.[0]
     if (!item) throw new Error('رد فاضي: ' + snippet(r.data))
@@ -177,16 +226,20 @@ const viaPackage = (pkg, call) => async (url) => {
     try { mod = await import(pkg) } catch (e) {
         throw new Error(e?.code === 'ERR_MODULE_NOT_FOUND' ? `${pkg} مش متثبتة (npm i ${pkg})` : `${pkg}: ${String(e?.message).slice(0, 100)}`)
     }
-    const data = await call(mod, url)
+    const data = await withRetry(() => call(mod, url), 2)
     const links = extractMedia(data)
     if (!links.length) throw new Error('مفيش روابط: ' + snippet(data))
     return links
 }
 
 const ajaxSearch = (host) => async (url) => {
-    const r = await axios.post(`https://${host}/api/ajaxSearch`,
+    const r = await withRetry(() => axios.post(`https://${host}/api/ajaxSearch`,
         new URLSearchParams({ q: url, t: 'media', lang: 'en' }).toString(),
-        { headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': UA, Origin: `https://${host}`, Referer: `https://${host}/` }, timeout: 25000 })
+        {
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': UA, Origin: `https://${host}`, Referer: `https://${host}/` },
+            httpsAgent: agent4,
+            timeout: 25000
+        }))
     const html = r.data?.data
     if (typeof html !== 'string' || !html) throw new Error('رد فاضي: ' + snippet(r.data))
     if (html.startsWith('eval(')) throw new Error('الموقع بقى يرجّع كود مشفّر (محتاج فك)')
@@ -206,11 +259,12 @@ const viaEmbedMirror = async (url) => {
     ]
     for (const target of candidates) {
         try {
-            const res = await axios.get(target, {
+            const res = await withRetry(() => axios.get(target, {
                 headers: { 'User-Agent': UA, Accept: 'text/html,*/*' },
+                httpsAgent: agent4,
                 timeout: 20000,
                 maxRedirects: 5
-            })
+            }), 2)
             const html = typeof res.data === 'string' ? res.data : ''
             const links = extractFromHtml(html)
             if (links.length) return links
@@ -220,9 +274,9 @@ const viaEmbedMirror = async (url) => {
 }
 
 const PROVIDERS = [
-    { name: 'ig-web', run: viaWeb },
-    { name: 'ig-mobile', run: viaMobile },
-    { name: 'yt-dlp', run: ytdlp },
+    { name: 'ig-web', run: viaWeb, needsCookie: true },
+    { name: 'ig-mobile', run: viaMobile, needsCookie: true },
+    { name: 'yt-dlp', run: ytdlp, needsCookie: true },
     { name: 'saveig', run: ajaxSearch('v3.saveig.app') },
     { name: 'snapinsta', run: ajaxSearch('snapinsta.app') },
     { name: 'mirror', run: viaEmbedMirror },
@@ -231,6 +285,7 @@ const PROVIDERS = [
 
 const shortErr = e => e.response?.status ? `HTTP ${e.response.status}` : (e.code || e.message || 'unknown').toString().slice(0, 140)
 
+// ━━━ فحص الكوكيز (بيتكاش 10 دقايق) — "صالحة" بس لو JSON فيه username ━━━
 let cookieCheck = { time: 0, text: '' }
 async function checkCookies() {
     if (Date.now() - cookieCheck.time < 10 * 60_000) return cookieCheck.text
@@ -242,17 +297,19 @@ async function checkCookies() {
     } else if (!/sessionid=/.test(cookie)) {
         text = 'الكوكيز من غير sessionid'
     } else {
+        const sum = cookieSummary(cookie)
+        const tail = ` | ${sum.count} كوكي${sum.missing.length ? ` | ناقص: ${sum.missing.join(', ')}` : ''}`
         try {
             const r = await axios.get('https://www.instagram.com/api/v1/accounts/current_user/?edit=true', {
-                headers: webHeaders(cookie), timeout: 20000
+                headers: webHeaders(cookie), httpsAgent: agent4, timeout: 20000
             })
             const u = r.data?.user?.username
-            text = u ? `صالحة (حساب @${u})` : 'غير نشطة أو منتهية (مفيش يوزر في الرد — استخرج كوكيز جديدة)'
+            text = u ? `صالحة (حساب @${u})${tail}` : `غير مؤكدة: ${classifyIg(r.data)}${tail}`
         } catch (e) {
             const s = e.response?.status
             text = (s === 400 || s === 401 || s === 403)
-                ? `منتهية أو الحساب متقيّد (HTTP ${s}) — طلّع كوكيز جديدة`
-                : `معرفتش أفحصها (${shortErr(e)})`
+                ? `مرفوضة (HTTP ${s}: ${classifyIg(e.response?.data)})${tail}`
+                : `معرفتش أفحصها (${shortErr(e)})${tail}`
         }
     }
     cookieCheck = { time: Date.now(), text }
@@ -270,30 +327,74 @@ export function sniff(buf, mime = '') {
 }
 
 async function download(url) {
-    const r = await axios.get(url, { headers: { 'User-Agent': UA, Accept: '*/*' }, timeout: 90000, responseType: 'arraybuffer', maxRedirects: 10 })
+    const r = await withRetry(() => axios.get(url, {
+        headers: { 'User-Agent': UA, Accept: '*/*' },
+        httpsAgent: agent4,
+        timeout: 90000,
+        responseType: 'arraybuffer',
+        maxRedirects: 10
+    }))
     const buffer = Buffer.from(r.data)
-    return { buffer, kind: sniff(buffer, String(r.headers['content-type'] || '')) }
+    const ctype = String(r.headers['content-type'] || '')
+    const kind = sniff(buffer, ctype)
+    if (buffer.length < 500) throw new Error(`ملف صغير (${buffer.length} بايت)`)
+    if (!kind) throw new Error(`مش ميديا (${ctype.split(';')[0] || 'نوع مجهول'})`)
+    return { buffer, kind }
+}
+
+async function sendMedia(conn, m, { buffer, kind }, index, total) {
+    if (kind === 'video') {
+        await conn.sendMessage(m.chat, { video: buffer, mimetype: 'video/mp4', caption: `🎬 Instagram Video\n📦 ${(buffer.length / 1048576).toFixed(2)} MB` }, { quoted: m })
+    } else {
+        await conn.sendMessage(m.chat, { image: buffer, caption: total > 1 ? `📷 Instagram (${index + 1}/${total})` : '📷 Instagram' }, { quoted: m })
+    }
 }
 
 async function handleDownload(m, conn, url) {
     const react = async (emoji) => { try { await conn.sendMessage(m.chat, { react: { text: emoji, key: m.key } }) } catch {} }
     await react('⏳')
 
-    let links = []
     const errors = []
+    let sent = 0
+
     for (const p of PROVIDERS) {
+        if (p.needsCookie && Date.now() < cookiesBadUntil) {
+            errors.push(`${p.name}: متخطّى (الجلسة مرفوضة، هيجرّب تاني بعد شوية)`)
+            continue
+        }
+
+        // 1) نجيب الروابط
+        let links
         try {
-            links = await p.run(url)
-            console.log(`[Instagram] ✅ ${p.name} (${links.length})`)
-            break
+            links = [...new Set(await p.run(url))]
         } catch (e) {
             const msg = `${p.name}: ${shortErr(e)}`
             errors.push(msg)
             console.error(`[Instagram] ❌ ${msg}`)
+            continue
+        }
+        console.log(`[Instagram] ${p.name} رجّع ${links.length} رابط`)
+
+        // 2) ننزّل ونبعت — لو ولا رابط اتحمّل، نكمّل على المزوّد اللي بعده
+        for (let i = 0; i < links.length; i++) {
+            try {
+                const file = await download(links[i])
+                await sendMedia(conn, m, file, i, links.length)
+                sent++
+            } catch (e) {
+                const msg = `${p.name}[${i + 1}/${links.length}] تحميل: ${shortErr(e)}`
+                errors.push(msg)
+                console.error(`[Instagram] ❌ ${msg} (${String(links[i]).slice(0, 80)})`)
+            }
+        }
+
+        if (sent) {
+            console.log(`[Instagram] ✅ ${p.name} (${sent}/${links.length})`)
+            break
         }
     }
 
-    if (!links.length) {
+    if (!sent) {
         await react('❌')
         const cookieStatus = await checkCookies().catch(() => 'معرفتش أفحصها')
         console.error(`[Instagram] الكوكيز: ${cookieStatus}`)
@@ -302,27 +403,6 @@ async function handleDownload(m, conn, url) {
             ? `\n\n🔧 *تفاصيل (للمطور):*\n🍪 الكوكيز: ${cookieStatus}\n${errors.map(e => `• ${e}`).join('\n')}`
             : ''
         return send(conn, m, `❌ فشل تحميل الرابط\nتأكد إن المنشور مش private${details}`)
-    }
-
-    let sent = 0
-    for (let i = 0; i < links.length; i++) {
-        try {
-            const { buffer, kind } = await download(links[i])
-            if (buffer.length < 500 || !kind) continue
-            if (kind === 'video') {
-                await conn.sendMessage(m.chat, { video: buffer, mimetype: 'video/mp4', caption: `🎬 Instagram Video\n📦 ${(buffer.length / 1048576).toFixed(2)} MB` }, { quoted: m })
-            } else {
-                await conn.sendMessage(m.chat, { image: buffer, caption: links.length > 1 ? `📷 Instagram (${i + 1}/${links.length})` : '📷 Instagram' }, { quoted: m })
-            }
-            sent++
-        } catch (e) {
-            console.error(`[Instagram] send error: ${shortErr(e)}`)
-        }
-    }
-
-    if (!sent) {
-        await react('❌')
-        return send(conn, m, '❌ لقيت الروابط بس تعذّر تحميل الملفات، حاول مرة أخرى')
     }
     await react('✅')
 }
