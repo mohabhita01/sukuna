@@ -327,10 +327,22 @@ export function sniff(buf, mime = '') {
     return null
 }
 
+const kindFromUrl = u => /\.(mp4|mov|m4v)(\?|$)/i.test(u) || /video/i.test(u) ? 'video' : /\.(jpe?g|png|webp)(\?|$)/i.test(u) ? 'image' : null
+
 async function download(url) {
-    const r = await axios.get(url, { headers: { 'User-Agent': UA, Accept: '*/*' }, timeout: 90000, responseType: 'arraybuffer', maxRedirects: 10, maxContentLength: MAX_MB * 1048576 })
+    const r = await axios.get(url, {
+        headers: { 'User-Agent': UA, Accept: '*/*', Referer: 'https://www.instagram.com/' },
+        timeout: 90000, responseType: 'arraybuffer', maxRedirects: 10,
+        maxContentLength: MAX_MB * 1048576, maxBodyLength: MAX_MB * 1048576
+    })
     const buffer = Buffer.from(r.data)
-    return { buffer, kind: sniff(buffer, String(r.headers['content-type'] || '')) }
+    const ct = String(r.headers['content-type'] || '')
+    let kind = sniff(buffer, ct) || kindFromUrl(url)
+    if (!kind || /text\/html|json/i.test(ct)) {
+        const head = buffer.subarray(0, 60).toString('utf8').replace(/\s+/g, ' ').slice(0, 50)
+        throw new Error(`مش ميديا (${ct || 'بدون نوع'}، ${buffer.length}B): ${head}`)
+    }
+    return { buffer, kind }
 }
 
 async function handleDownload(m, conn, url) {
@@ -362,13 +374,15 @@ async function handleDownload(m, conn, url) {
     links = links.slice(0, MAX_ITEMS)
     const meta = await metaP
     let sent = 0
+    const failed = []
     for (let i = 0; i < links.length; i++) {
+        const mkCaption = size => sent === 0
+            ? buildCaption(meta, url, links.length === 1 ? size : 0)
+            : `📷 Instagram (${i + 1}/${links.length})`
         try {
             const { buffer, kind } = await download(links[i])
-            if (buffer.length < 500 || !kind) continue
-            const caption = sent === 0
-                ? buildCaption(meta, url, links.length === 1 ? buffer.length : 0)
-                : `📷 Instagram (${i + 1}/${links.length})`
+            if (buffer.length < 500) throw new Error(`ملف صغير (${buffer.length}B)`)
+            const caption = mkCaption(buffer.length)
             if (kind === 'video') {
                 await conn.sendMessage(m.chat, { video: buffer, mimetype: 'video/mp4', caption }, { quoted: m })
             } else {
@@ -376,13 +390,24 @@ async function handleDownload(m, conn, url) {
             }
             sent++
         } catch (e) {
-            console.error(`[Instagram] send error: ${shortErr(e)}`)
+            const why = shortErr(e)
+            console.error(`[Instagram] ملف ${i + 1}: ${why} | ${String(links[i]).slice(0, 120)}`)
+            // خطة بديلة: خلّي واتساب يسحب الملف من الرابط بنفسه
+            try {
+                const k = kindFromUrl(links[i]) || 'video'
+                const caption = mkCaption(0)
+                await conn.sendMessage(m.chat, k === 'video' ? { video: { url: links[i] }, mimetype: 'video/mp4', caption } : { image: { url: links[i] }, caption }, { quoted: m })
+                sent++
+                console.log(`[Instagram] ✅ ملف ${i + 1} اتبعت بالرابط المباشر`)
+            } catch (e2) {
+                failed.push(`ملف ${i + 1}: ${why} ← بالرابط: ${shortErr(e2)}`)
+            }
         }
     }
 
     if (!sent) {
         await react('❌')
-        return send(conn, m.chat, '❌ لقيت الروابط بس تعذّر تحميل الملفات، حاول مرة أخرى', m)
+        return send(conn, m.chat, `❌ لقيت الروابط بس تعذّر تحميل الملفات\n\n🔧 *تفاصيل (للمطور):*\n${failed.slice(0, 4).map(e => `• ${e}`).join('\n')}`, m)
     }
     await react('✅')
 }
