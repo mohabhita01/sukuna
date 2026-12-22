@@ -451,3 +451,32 @@ async function handleDownload(m, conn, url) {
             `❌ فشل تحميل الرابط\nتأكد إن المنشور مش private\n\n🔧 *تفاصيل (للمطور):*\n${errors.slice(0, 6).map(e => `• ${e}`).join('\n')}`, m)
     }
     await react('✅')
+}
+
+// ━━━ الأمر ━━━
+let handler = async (m, ctx) => {
+    const { conn, text, usedPrefix, command } = ctx
+    const input = (text || '').trim()
+
+    // الرابط من الرسالة، أو من رسالة اتعمل لها رد
+    const url = extractLink(input) || extractLink(m.quoted?.text) || extractLink(m.quoted?.caption)
+
+    if (url && !isProfileLink(url)) return handleDownload(m, conn, url)
+
+    // يوزر أو رابط بروفايل → بروفايل الحساب (ig.js)
+    if (input) {
+        try {
+            const mod = await import('./ig.js')
+            if (typeof mod.default === 'function') return await mod.default(m, ctx)
+        } catch (e) { console.error('[Instagram] profile:', e?.message) }
+    }
+
+    return send(conn, m.chat,
+        `📷 *Instagram*\n\n• تحميل منشور/ريل/ألبوم مع التفاصيل:\n${usedPrefix}${command} https://www.instagram.com/reel/...\n\n• بروفايل حساب:\n${usedPrefix}${command} username\n\n💡 تقدر كمان ترد على رسالة فيها رابط بالأمر.`, m)
+}
+
+handler.help = ['انستا <رابط>']
+handler.tags = ['downloader']
+handler.command = /^(انستا|انستجرام|instagram|ig)$/i
+
+export default handler
