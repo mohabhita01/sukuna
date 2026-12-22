@@ -1,9 +1,9 @@
-// plugins/viewonce.js — كشف رسائل "عرض لمرة واحدة" والفويسات
+// plugins/viewonce.js — كشف رسائل "عرض لمرة واحدة" والفويسات (نسخة موسعة)
 // الاستخدام: رد على رسالة عرض لمرة واحدة بكلمة .ع
 
 import { downloadContentFromMessage } from '@whiskeysockets/baileys'
 
-const VER = 8
+const VER = 9
 const MAX_CACHE = 500
 const WRAPPERS = [
     'viewOnceMessage',
@@ -20,6 +20,7 @@ const MEDIA = { imageMessage: 'image', videoMessage: 'video', audioMessage: 'aud
 
 if (!global._voCache) global._voCache = new Map()
 if (!global._voByMedia) global._voByMedia = new Map()
+if (!global._voByChat) global._voByChat = new Map()
 if (global.__voSeenVer !== VER) { global._voSeen = []; global.__voSeenVer = VER }
 if (!global._voSeen) global._voSeen = []
 global._voCount = global._voCount || 0
@@ -38,6 +39,10 @@ function mediaKeyId(media) {
     if (!raw) return null
     if (typeof raw === 'string') return raw
     try { return Buffer.from(raw).toString('base64') } catch { return null }
+}
+
+function hasDownloadableMedia(media) {
+    return Boolean(media && typeof media === 'object' && (media.mediaKey || media.directPath || media.url))
 }
 
 function putCache(map, key, val) {
@@ -94,21 +99,16 @@ export function findViewOnce(message, { allowUnflaggedAudio = false } = {}) {
     for (const key of Object.keys(MEDIA)) {
         const media = inner[key]
         if (!media || typeof media !== 'object') continue
-        if (hasViewOnceFlag(media, message, wrapped)) {
+        if (hasViewOnceFlag(media, message, wrapped) || (key === 'audioMessage' && allowUnflaggedAudio)) {
             return { type: MEDIA[key], media }
         }
     }
 
-    // فحص متداخل لأي غلاف فرعي غير معروف
     for (const val of Object.values(inner)) {
         if (val && typeof val === 'object' && val.message) {
             const nested = findViewOnce(val.message, { allowUnflaggedAudio: false })
             if (nested) return nested
         }
-    }
-
-    if (allowUnflaggedAudio && inner.audioMessage && typeof inner.audioMessage === 'object') {
-        return { type: 'audio', media: inner.audioMessage }
     }
     return null
 }
@@ -116,9 +116,10 @@ export function findViewOnce(message, { allowUnflaggedAudio = false } = {}) {
 function store(raw) {
     try {
         const id = raw?.key?.id
+        const chat = raw?.key?.remoteJid
         if (id && !raw.message) {
-            global._voSeen.push(`بدون محتوى: stub=${raw.messageStubType ?? '-'} params=${JSON.stringify(raw.messageStubParameters || []).slice(0, 80)}`)
-            if (global._voSeen.length > 6) global._voSeen.shift()
+            global._voSeen.push(`بدون محتوى: id=${id} stub=${raw.messageStubType ?? '-'} params=${JSON.stringify(raw.messageStubParameters || []).slice(0, 80)}`)
+            if (global._voSeen.length > 8) global._voSeen.shift()
             return
         }
         if (!id || !raw.message) return
@@ -129,15 +130,22 @@ function store(raw) {
         const plain = Object.keys(rest).every(k => ['conversation', 'extendedTextMessage', 'messageContextInfo', 'reactionMessage', 'senderKeyDistributionMessage'].includes(k))
         if (!plain) {
             global._voSeen.push(sh.slice(0, 200) + (raw.messageStubType ? ' stub=' + raw.messageStubType : ''))
-            if (global._voSeen.length > 6) global._voSeen.shift()
+            if (global._voSeen.length > 8) global._voSeen.shift()
         }
 
         const found = findViewOnce(raw.message)
         if (!found) return
 
-        putCache(global._voCache, id, raw)
+        const entry = { raw, ts: Date.now(), type: found.type, media: found.media }
+        putCache(global._voCache, id, entry)
         const mKey = mediaKeyId(found.media)
-        if (mKey) putCache(global._voByMedia, mKey, raw)
+        if (mKey) putCache(global._voByMedia, mKey, entry)
+        if (chat) {
+            const list = global._voByChat.get(chat) || []
+            list.push(entry)
+            if (list.length > 20) list.shift()
+            global._voByChat.set(chat, list)
+        }
         console.log('[عرض] ✅ اتسجلت رسالة عرض مرة واحدة:', id, found.type)
     } catch (e) { console.error('[عرض store]', e.message) }
 }
@@ -146,7 +154,9 @@ function attach(conn) {
     if (!conn?.ev || conn.__voAttached === VER) return
     try {
         if (conn.__voListener) conn.ev.off('messages.upsert', conn.__voListener)
-        const listener = up => { for (const raw of up?.messages || []) store(raw) }
+        const listener = up => {
+            for (const raw of up?.messages || []) store(raw)
+        }
         conn.ev.on('messages.upsert', listener)
         conn.__voListener = listener
         conn.__voAttached = VER
@@ -189,27 +199,32 @@ function extractContextInfo(message) {
 const handler = async (m, { conn }) => {
     attach(conn)
     try {
-        const ctx = extractContextInfo(m.message) || m.quoted?.fakeObj?.message && extractContextInfo(m.quoted.fakeObj.message)
+        const ctx = extractContextInfo(m.message) || (m.quoted?.fakeObj?.message && extractContextInfo(m.quoted.fakeObj.message))
         const quotedMsg = ctx?.quotedMessage || m.quoted?.message || m.quoted?.msg
         if (!quotedMsg) return m.reply('⚠️ رد على رسالة عرض لمرة واحدة بكتابة .ع')
 
         const stanzaId = ctx?.stanzaId || m.quoted?.key?.id || m.quoted?.id
         const cachedById = stanzaId ? global._voCache.get(stanzaId) : null
 
-        const quotedFound = findViewOnce(quotedMsg) || findViewOnce(quotedMsg, { allowUnflaggedAudio: Boolean(m.quoted?.msg?.ptt || quotedMsg?.audioMessage?.ptt) })
+        const quotedFound = findViewOnce(quotedMsg, { allowUnflaggedAudio: Boolean(m.quoted?.msg?.ptt || quotedMsg?.audioMessage?.ptt) })
         const quotedMediaKey = mediaKeyId(quotedFound?.media)
         const cachedByMedia = quotedMediaKey ? global._voByMedia.get(quotedMediaKey) : null
 
-        const cached = cachedById || cachedByMedia
-        const found =
-            (cached && findViewOnce(cached.message, { allowUnflaggedAudio: true })) ||
-            quotedFound
+        // احتياطي أخير: آخر رسالة عرض لمرة واحدة في نفس الشات خلال آخر 10 دقائق
+        const chatList = global._voByChat.get(m.chat) || []
+        const recentChatEntry = [...chatList].reverse().find(e => Date.now() - e.ts < 10 * 60 * 1000)
 
-        if (!found || !found.media) {
-            return m.reply(`❌ مقدرتش ألاقي الرسالة دي.\nلازم تكون وصلت للبوت وهو شغال (البوت بيفقد اللي سجّله لما يعمل Restart).\n\n🔧 فحص:\n• المسجّل: ${global._voCache.size}\n• المستمع: ${conn.__voAttached === VER ? 'شغال' : 'مش شغال'}\n• رسائل شافها المستمع: ${global._voCount}\n• شكل الرسالة اللي رديت عليها:\n${JSON.stringify(shape(quotedMsg)).slice(0, 400)}\n• آخر رسائل مش نص وصلت:\n${global._voSeen.join('\n') || '(ولا واحدة)'}`)
+        const entry = cachedById || cachedByMedia || recentChatEntry
+        const found =
+            (entry && hasDownloadableMedia(entry.media) && { type: entry.type, media: entry.media }) ||
+            (entry && findViewOnce(entry.raw.message, { allowUnflaggedAudio: true })) ||
+            (hasDownloadableMedia(quotedFound?.media) && quotedFound)
+
+        if (!found || !hasDownloadableMedia(found.media)) {
+            return m.reply(`❌ مقدرتش ألاقي الرسالة دي (واتساب بعتها كـ extendedTextMessage فاضية بدون مفاتيح ميديا).\n\n🔧 فحص:\n• المسجّل: ${global._voCache.size}\n• المستمع: ${conn.__voAttached === VER ? 'شغال' : 'مش شغال'}\n• رسائل شافها المستمع: ${global._voCount}\n• شكل الرسالة اللي رديت عليها:\n${JSON.stringify(shape(quotedMsg)).slice(0, 400)}\n• آخر رسائل مش نص وصلت:\n${global._voSeen.join('\n') || '(ولا واحدة)'}`)
         }
 
-        if (stanzaId && cached) putCache(global._voCache, stanzaId, cached)
+        if (stanzaId && entry) putCache(global._voCache, stanzaId, entry)
 
         await conn.sendMessage(m.chat, { react: { text: '👁️', key: m.key } }).catch(() => {})
         const buffer = await download(found.media, found.type)
