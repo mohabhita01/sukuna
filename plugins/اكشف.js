@@ -14,10 +14,12 @@ const B = _baileys.downloadMediaMessage ? _baileys : (_baileys.default || _baile
 if (!global._deletedMsgs) global._deletedMsgs = {}
 if (!global._msgCache)    global._msgCache    = {}
 
-const MAX = 50                       // أقصى محذوفات محفوظة لكل شات
-const LIMIT = 10                     // كام رسالة تتعرض في الأمر
-const CACHE_MAX = 300                // أقصى رسايل في الكاش
-const MAX_MEDIA_BYTES = 20 * 1024 * 1024  // مش بنخزّن ميديا أكبر من كده
+const MAX = 100                      // أقصى محذوفات محفوظة لكل شات
+const LIMIT = 40                     // كام رسالة تتعرض في الأمر
+const CACHE_MAX = 2000               // أقصى رسايل في الكاش (النصوص خفيفة)
+const MAX_MEDIA_BYTES = 20 * 1024 * 1024    // مش بنخزّن ميديا واحدة أكبر من كده
+const MEDIA_BUDGET = 200 * 1024 * 1024      // إجمالي الميديا في الذاكرة، والأقدم بيتشال لما نعدّي الحد
+const CHUNK_CHARS = 3500             // أقصى طول للرسالة النصية الواحدة
 
 // رقم بدون @ ولا :device، عشان نقارن بثبات
 function num(jid) {
@@ -29,10 +31,14 @@ function num(jid) {
 // ودول مش نفس الأرقام فمينفعش نستنتج واحد من التاني رياضيًا.
 // فبنبني خريطة ربط بين الاتنين من أي رسالة فيها الشكلين مع بعض، ومن بيانات الجروب،
 // وبعدين أي مقارنة بتوسّع كل رقم لكل مرادفاته المعروفة.
-if (!global._lidMap) global._lidMap = new Map() // num -> Set(نفس الشخص)
+// (النسخة الأقدم كانت بتربط رقم الجروب برقم كل شخص، فبنصفّر أي ربط قديم)
+if (global._lidMapV !== 2) { global._lidMap = new Map(); global._lidMapV = 2 } // num -> Set(نفس الشخص)
+
+// بس JIDs الأشخاص: ممنوع نخلط رقم الجروب (@g.us) أو البث مع أرقام الأشخاص
+const isUserJid = j => /@(s\.whatsapp\.net|lid|c\.us)$/.test(String(j || ''))
 
 function linkIdentities(jids) {
-  const nums = [...new Set(jids.filter(Boolean).map(num).filter(Boolean))]
+  const nums = [...new Set(jids.filter(isUserJid).map(num).filter(Boolean))]
   if (nums.length < 2) return
   const group = new Set(nums)
   for (const n of nums) {
@@ -53,7 +59,7 @@ function expand(nums) {
 }
 
 function allNums(...jids) {
-  return expand([...new Set(jids.filter(Boolean).map(num).filter(Boolean))])
+  return expand([...new Set(jids.filter(isUserJid).map(num).filter(Boolean))])
 }
 
 // بيربط رقم الهاتف برقم الـ lid لكل أعضاء الجروب (أدق حل لمشكلة الرقمين)
@@ -91,7 +97,7 @@ function getTargetPeople(m) {
 }
 
 function matchesAny(msg, people) {
-  const stored = expand(msg.senderNums?.length ? msg.senderNums : [num(msg.sender)])
+  const stored = allNums(...(msg.jids?.length ? msg.jids : [msg.sender]))
   return people.some(p => {
     const target = allNums(...p)
     for (const n of stored) if (target.has(n)) return true
@@ -118,7 +124,7 @@ const handler = async (m, { conn, isROwner }) => {
 
   if (!msgs.length) {
     if (people.length) {
-      console.log('[اكشف] مفيش تطابق. المطلوب:', people.map(p => [...allNums(...p)]), '| المخزّن:', all.map(x => x.senderNums))
+      console.log('[اكشف] مفيش تطابق. المطلوب:', people.map(p => [...allNums(...p)]), '| المخزّن:', all.map(x => [...allNums(...(x.jids?.length ? x.jids : [x.sender]))]))
     }
     const text = people.length
       ? `📭 مفيش رسايل محذوفة لـ ${targetTags} دلوقتي.${all.length ? `\n(في الشات ${all.length} رسالة محذوفة لناس تانيين)` : ''}\n\nℹ️ لازم الرسالة تكون وصلت للبوت قبل ما تتمسح.`
@@ -130,9 +136,10 @@ const handler = async (m, { conn, isROwner }) => {
   const showWho = !people.length               // لو الفلتر على شخص واحد مفيش داعي نكرر اسمه
   const allSenders = [...new Set(recent.map(x => x.sender).filter(Boolean))]
 
+  const more = msgs.length > recent.length ? ` من ${msgs.length}` : ''
   let title = people.length
-    ? `🔍 *المحذوف لـ ${targetTags}* (${recent.length})`
-    : `🔍 *آخر ${recent.length} رسالة محذوفة*`
+    ? `🔍 *المحذوف لـ ${targetTags}* (${recent.length}${more})`
+    : `🔍 *آخر ${recent.length}${more} رسالة محذوفة*`
   let titleMentions = people.length ? targetJids : allSenders
 
   let buf = []        // نصوص مستنية الإرسال
@@ -140,12 +147,22 @@ const handler = async (m, { conn, isROwner }) => {
 
   const sendText = (text, mentions) => conn.sendMessage(chatId, { text, mentions: [...mentions] }, { quoted: m })
 
+  const SEP = '\n\n━━━━━━━━\n\n'
   const flush = async () => {
     if (!buf.length) return
-    const head = title ? `${title}\n\n` : ''
-    const mentions = new Set([...bufMentions, ...(title ? titleMentions : [])])
+    const chunks = []
+    let cur = ''
+    for (const part of buf) {
+      if (cur && (cur.length + SEP.length + part.length) > CHUNK_CHARS) { chunks.push(cur); cur = part }
+      else cur = cur ? cur + SEP + part : part
+    }
+    if (cur) chunks.push(cur)
+    for (let i = 0; i < chunks.length; i++) {
+      const head = i === 0 && title ? `${title}\n\n` : ''
+      const mentions = new Set([...bufMentions, ...(i === 0 && title ? titleMentions : [])])
+      await sendText(head + chunks[i], mentions)
+    }
     title = ''
-    await sendText(head + buf.join('\n\n━━━━━━━━\n\n'), mentions)
     buf = []
     bufMentions = new Set()
   }
@@ -190,14 +207,16 @@ const handler = async (m, { conn, isROwner }) => {
         await conn.sendMessage(chatId, { video: msg.media, caption: `${header}${msg.caption ? '\n📝 ' + msg.caption : ''}`, mentions: mentionList }, { quoted: m })
       } else if (msg.type === 'sticker') {
         await sendText(header, mentionList)
-        await conn.sendMessage(chatId, { sticker: msg.media }, { quoted: m })
+        await conn.sendMessage(chatId, { sticker: msg.media, isAnimated: !!msg.animated }, { quoted: m })
       } else if (msg.type === 'audio') {
         await sendText(header, mentionList)
-        await conn.sendMessage(chatId, msg.ptt === false
-          ? { audio: msg.media, mimetype: msg.mime || 'audio/mpeg' }
-          : { audio: msg.media, mimetype: 'audio/ogg; codecs=opus', ptt: true }, { quoted: m })
+        // النوع بنحدده من محتوى الملف نفسه (مش بنفترض ogg) عشان الصوت يشتغل صح
+        const content = { audio: msg.media, mimetype: sniffAudio(msg.media, msg.mime), ptt: msg.ptt !== false }
+        if (msg.seconds) content.seconds = msg.seconds
+        if (msg.waveform?.length) content.waveform = msg.waveform
+        await conn.sendMessage(chatId, content, { quoted: m })
       }
-      await new Promise(r => setTimeout(r, 500))
+      await new Promise(r => setTimeout(r, 700))
     } catch (e) {
       console.error('[اكشف send]', msg.type, e.message)
       await sendText(`${header}\n⚠️ حصل خطأ وأنا ببعته (${String(e.message).slice(0, 80)})`, mentionList).catch(() => {})
@@ -230,6 +249,28 @@ function labelOf(actualType) {
   if (t.includes('location')) return '📍 موقع'
   if (t.includes('poll')) return '📊 استطلاع'
   return '📎 رسالة'
+}
+
+function sniffAudio(buf, fallback) {
+  const s4 = buf.subarray(0, 4).toString('latin1')
+  if (s4 === 'OggS') return 'audio/ogg; codecs=opus'
+  if (buf.subarray(4, 8).toString('latin1') === 'ftyp') return 'audio/mp4'
+  if (s4 === 'RIFF') return 'audio/wav'
+  if (s4.startsWith('ID3') || (buf[0] === 0xFF && (buf[1] & 0xE0) === 0xE0)) return 'audio/mpeg'
+  return fallback || 'audio/ogg; codecs=opus'
+}
+
+const toBuf = w => (!w ? null : typeof w === 'string' ? Buffer.from(w, 'base64') : Buffer.from(w))
+
+// لو الميديا في الذاكرة عدّت الحد، بنشيل ميديا أقدم الرسايل (اللي لسه ما اتمسحتش)
+function enforceMediaBudget() {
+  const entries = Object.values(global._msgCache)
+  let total = entries.reduce((a, e) => a + (e.media?.length || 0), 0)
+  if (total <= MEDIA_BUDGET) return
+  for (const e of entries) {            // الأقدم الأول
+    if (total <= MEDIA_BUDGET) break
+    if (e.media && !e.deleted) { total -= e.media.length; e.media = null }
+  }
 }
 
 async function grabMedia(m, conn) {
@@ -272,6 +313,7 @@ handler.before = async function (m, { conn } = {}) {
 
       if (!global._deletedMsgs[chatId]) global._deletedMsgs[chatId] = []
       const list = global._deletedMsgs[chatId]
+      cached.deleted = true
       if (!list.some(x => x.id === cached.id)) list.unshift(cached)
       if (list.length > MAX) global._deletedMsgs[chatId] = list.slice(0, MAX)
 
@@ -316,15 +358,18 @@ handler.before = async function (m, { conn } = {}) {
 
     if (isViewOnce && media) caption = (inner.caption || '') + ' 👁️ [view once]'
 
+    // JIDs الأشخاص بس. (remoteJid في الجروبات هو رقم الجروب نفسه، وده كان بيلخبط كل الأعضاء)
     const senderCandidates = [
-      m.sender, m.key?.participant, m.key?.participantAlt, m.key?.participantPn, m.key?.remoteJid
-    ].filter(Boolean)
+      m.sender, m.key?.participant, m.key?.participantAlt, m.key?.participantPn,
+      chatId?.endsWith('@g.us') ? null : m.key?.remoteJid
+    ].filter(isUserJid)
     linkIdentities(senderCandidates) // سجّل أي ربط جديد بين رقم الهاتف ورقم الليد لنفس الشخص
 
     global._msgCache[msgId] = {
       id:      msgId,
+      chat:    chatId,
       sender:  m.sender || m.key?.participant || m.key?.remoteJid,
-      senderNums: [...allNums(...senderCandidates)],
+      jids:    [...new Set(senderCandidates)],
       text:    String(text).slice(0, 500),
       caption: String(caption).slice(0, 300),
       type,
@@ -332,8 +377,12 @@ handler.before = async function (m, { conn } = {}) {
       media,
       mime:    inner.mimetype,
       ptt:     type === 'audio' ? !!inner.ptt : undefined,
+      seconds: type === 'audio' ? inner.seconds : undefined,
+      waveform: type === 'audio' ? toBuf(inner.waveform) : undefined,
+      animated: type === 'sticker' ? !!inner.isAnimated : undefined,
       time:    Date.now()
     }
+    if (media) enforceMediaBudget()
 
     // نظف الكاش لو كبر
     const keys = Object.keys(global._msgCache)
