@@ -26,6 +26,26 @@ function unwrap(message) {
     return cur
 }
 
+// كارت "تم ذكر هذه المجموعة" بيكون نص عادي (extendedTextMessage غالبًا) جوه contextInfo
+// بتاعه فيه quotedMessage هو الحالة الأصلية نفسها، وremoteJid بيبقى status@broadcast
+function findStatusMention(message) {
+    if (!message || typeof message !== 'object') return null
+    for (const key of Object.keys(message)) {
+        const ctx = message[key]?.contextInfo
+        if (ctx?.quotedMessage && ctx.remoteJid === 'status@broadcast') {
+            return { msg: ctx.quotedMessage, author: ctx.participant || null }
+        }
+    }
+    return null
+}
+
+function shapeKeys(o, d = 0) {
+    if (!o || typeof o !== 'object' || d > 3) return o
+    const out = {}
+    for (const k of Object.keys(o)) out[k] = (o[k] && typeof o[k] === 'object') ? shapeKeys(o[k], d + 1) : true
+    return out
+}
+
 function normalizeNum(raw) {
     const digits = String(raw || '').replace(/[^\d]/g, '')
     return digits ? digits + '@s.whatsapp.net' : null
@@ -104,19 +124,32 @@ const handler = async (m, { conn, args }) => {
         const quotedRaw = m.quoted ? (m.quoted.message || m.quoted) : null
 
         if (quotedRaw) {
+            // كارت "تم ذكر هذه المجموعة" → الحالة الحقيقية جوه contextInfo.quotedMessage
+            const mention = findStatusMention(quotedRaw)
+            if (mention) {
+                if (mention.author) pushStatus(mention.author, mention.msg)
+                const sent = await sendMessageContent(conn, m.chat, mention.msg, m)
+                if (sent) return
+            }
+
+            // حالة متشاركة/متبعوتة مباشرة في الجروب (صورة/فيديو/صوت فعلي)
             const inner = unwrap(quotedRaw)
-            const isStatusCard = WRAPPERS.some(w => quotedRaw[w]) || Object.keys(MEDIA).some(k => inner?.[k])
+            const isStatusCard = !mention && (WRAPPERS.some(w => quotedRaw[w]) || Object.keys(MEDIA).some(k => inner?.[k]))
 
             if (isStatusCard) {
                 const sent = await sendMessageContent(conn, m.chat, quotedRaw, m)
                 if (sent) return
-                return m.reply('⚠️ مقدرتش أجهّز الحالة دي.')
             }
 
             // رد عادي على رسالة شخص (مش حالة) وبدون رقم/منشن → هات آخر حالة مسجّلة لصاحب الرسالة
             if (!explicitTarget) {
-                const quotedSender = m.quoted.sender || m.quoted.participant || m.quoted.key?.participant
+                const quotedSender = mention?.author || m.quoted.sender || m.quoted.participant || m.quoted.key?.participant
                 if (quotedSender) return sendCached(conn, m, quotedSender)
+            }
+
+            if (!explicitTarget) {
+                console.error('[حالتو] شكل الرسالة اللي ما عرفتش أتعامل معاها:', JSON.stringify(shapeKeys(quotedRaw)).slice(0, 500))
+                return m.reply('⚠️ مقدرتش أعرف نوع الرسالة دي.')
             }
         }
 
