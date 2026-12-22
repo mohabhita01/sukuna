@@ -2,7 +2,7 @@
 // ✧ Instagram Downloader 🎬 (v6) — تحميل المنشور + تفاصيله
 //   .انستا <رابط بوست / ريل / ألبوم>   ← بينزّل الميديا ويجيب التفاصيل (صاحب الحساب، لايكات، كومنتات، مشاهدات، تاريخ، كابشن...)
 //   .انستا <يوزر>                       ← بيفتح بروفايل الحساب (من ig.js)
-// الترتيب: API بالكوكيز ← yt-dlp ← instagram-url-direct ← saveig ← btch
+// الترتيب: API بالكوكيز ← yt-dlp ← igexport ← saveig ← btch
 // التفاصيل بتتجاب بالتوازي مع التحميل، ولو فشلت التحميل بيكمّل عادي.
 
 import axios from 'axios'
@@ -125,29 +125,35 @@ async function fetchApiItem(url) {
     const mm = parseIgUrl(url)
     if (!mm) throw new Error('الرابط مش منشور/ريل (ستوري غير مدعوم هنا)')
 
+    const id = shortcodeToId(mm[1])
     const csrf = /csrftoken=([^;]+)/.exec(cookie)?.[1] || ''
-    let r
-    try {
-        r = await axios.get(`https://i.instagram.com/api/v1/media/${shortcodeToId(mm[1])}/info/`, {
-            headers: {
-                'User-Agent': IG_APP_UA,
-                'X-IG-App-ID': IG_APP_ID,
-                'X-CSRFToken': csrf,
-                Cookie: cookie,
-                Accept: '*/*'
-            },
-            timeout: 25000
-        })
-    } catch (e) {
-        const s = e.response?.status
-        if (s === 400 || s === 401 || s === 403) throw new Error(`HTTP ${s} — الكوكيز منتهية أو الحساب متقيّد`)
-        if (s === 404) throw new Error('المنشور مش موجود أو private')
-        throw e
+    // بنجرّب API الموبايل، ولو رفض بنجرّب API الويب
+    const attempts = [
+        { name: 'mobile', u: `https://i.instagram.com/api/v1/media/${id}/info/`, h: { 'User-Agent': IG_APP_UA } },
+        { name: 'web', u: `https://www.instagram.com/api/v1/media/${id}/info/`, h: { 'User-Agent': UA, 'X-Requested-With': 'XMLHttpRequest', Referer: 'https://www.instagram.com/' } }
+    ]
+    let lastErr = new Error('فشل')
+    for (const at of attempts) {
+        try {
+            const r = await axios.get(at.u, {
+                headers: { ...at.h, 'X-IG-App-ID': IG_APP_ID, 'X-CSRFToken': csrf, Cookie: cookie, Accept: '*/*' },
+                timeout: 25000
+            })
+            const item = r.data?.items?.[0]
+            if (item) return item
+            const d = r.data || {}
+            if (d.status === 'fail' || d.message) {
+                lastErr = new Error(/login|checkpoint|challenge/i.test(JSON.stringify(d))
+                    ? `${at.name}: إنستغرام طلب تسجيل دخول/تحقق — الجلسة منتهية`
+                    : `${at.name}: إنستغرام رفض الجلسة (كوكيز منتهية أو الـ IP متقيّد)`)
+            } else lastErr = new Error(`${at.name}: رد فاضي: ${snippet(d)}`)
+        } catch (e) {
+            const sc = e.response?.status
+            if (sc === 404) throw new Error('المنشور مش موجود أو private')
+            lastErr = (sc === 400 || sc === 401 || sc === 403) ? new Error(`${at.name}: HTTP ${sc} — الكوكيز منتهية أو الحساب متقيّد`) : e
+        }
     }
-
-    const item = r.data?.items?.[0]
-    if (!item) throw new Error('رد فاضي: ' + snippet(r.data))
-    return item
+    throw lastErr
 }
 
 const viaApi = async (url) => {
@@ -217,10 +223,22 @@ const ajaxSearch = (host) => async (url) => {
     return links
 }
 
+// igexport: نفس الخدمة اللي شغّالة في أمر ايديت (فيديو/ريلز بس)
+const viaIgexport = async (url) => {
+    const r = await axios.get('https://igexport.com/api/ig-reels/', {
+        params: { url, videoOnly: 1 },
+        headers: { 'User-Agent': UA, Accept: 'application/json', Referer: 'https://igexport.com/ar/video-download/', Origin: 'https://igexport.com' },
+        timeout: 30000
+    })
+    const v = r.data?.media?.videoUrl
+    if (!r.data?.ok || !v) throw new Error('رد غير متوقع: ' + snippet(r.data))
+    return [v]
+}
+
 const PROVIDERS = [
     { name: 'ig-api', run: viaApi },
     { name: 'yt-dlp', run: ytdlp },
-    { name: 'instagram-url-direct', run: viaPackage('instagram-url-direct', (m, u) => (m.instagramGetUrl || m.default?.instagramGetUrl || m.default || m)(u)) },
+    { name: 'igexport', run: viaIgexport },
     { name: 'saveig', run: ajaxSearch('v3.saveig.app') },
     { name: 'btch', run: viaPackage('btch-downloader', (m, u) => (m.igdl || m.default?.igdl)(u)) },
 ]
@@ -433,32 +451,3 @@ async function handleDownload(m, conn, url) {
             `❌ فشل تحميل الرابط\nتأكد إن المنشور مش private\n\n🔧 *تفاصيل (للمطور):*\n${errors.slice(0, 6).map(e => `• ${e}`).join('\n')}`, m)
     }
     await react('✅')
-}
-
-// ━━━ الأمر ━━━
-let handler = async (m, ctx) => {
-    const { conn, text, usedPrefix, command } = ctx
-    const input = (text || '').trim()
-
-    // الرابط من الرسالة، أو من رسالة اتعمل لها رد
-    const url = extractLink(input) || extractLink(m.quoted?.text) || extractLink(m.quoted?.caption)
-
-    if (url && !isProfileLink(url)) return handleDownload(m, conn, url)
-
-    // يوزر أو رابط بروفايل → بروفايل الحساب (ig.js)
-    if (input) {
-        try {
-            const mod = await import('./ig.js')
-            if (typeof mod.default === 'function') return await mod.default(m, ctx)
-        } catch (e) { console.error('[Instagram] profile:', e?.message) }
-    }
-
-    return send(conn, m.chat,
-        `📷 *Instagram*\n\n• تحميل منشور/ريل/ألبوم مع التفاصيل:\n${usedPrefix}${command} https://www.instagram.com/reel/...\n\n• بروفايل حساب:\n${usedPrefix}${command} username\n\n💡 تقدر كمان ترد على رسالة فيها رابط بالأمر.`, m)
-}
-
-handler.help = ['انستا <رابط>']
-handler.tags = ['downloader']
-handler.command = /^(انستا|انستجرام|instagram|ig)$/i
-
-export default handler
