@@ -379,6 +379,62 @@ async function metaFromEmbed(url) {
     return parseEmbedHtml(r.data)
 }
 
+// ━━━ تفاصيل من بيانات المعاينة العامة (og tags) — بتتقدّم لبوتات المعاينة من غير تسجيل دخول ━━━
+const decodeEntities = t => String(t || '')
+    .replace(/&quot;/g, '"').replace(/&#39;|&#x27;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
+    .replace(/&amp;/g, '&')
+const parseCount = t => {
+    const m = String(t || '').trim().match(/^([\d.,]+)\s*([KkMm])?$/)
+    if (!m) return null
+    const n = Number(m[1].replace(/,/g, ''))
+    if (isNaN(n)) return null
+    return Math.round(n * ({ k: 1e3, m: 1e6 }[(m[2] || '').toLowerCase()] || 1))
+}
+
+export function parseOgHtml(html) {
+    const og = prop => decodeEntities(String(html).match(new RegExp(`<meta[^>]+property=["']og:${prop}["'][^>]+content=["']([^"']*)["']`, 'i'))?.[1]
+        || String(html).match(new RegExp(`<meta[^>]+content=["']([^"']*)["'][^>]+property=["']og:${prop}["']`, 'i'))?.[1])
+    const desc = og('description'), title = og('title')
+    const m = { type: 'reel', count: 1, verified: false, location: null, music: null, duration: null,
+        username: null, fullName: null, caption: '', likes: null, comments: null, views: null, date: null }
+
+    // مثال: 1,234 likes, 56 comments - username on December 1, 2025: "caption"
+    const d = desc.match(/^([\d.,]+[KkMm]?)\s+likes?,\s+([\d.,]+[KkMm]?)\s+comments?\s+-\s+(.+?)\s+on\s+([A-Za-z]+ \d{1,2}, \d{4}):\s*["“]?([\s\S]*?)["”]?\.?$/)
+    if (d) {
+        m.likes = parseCount(d[1]); m.comments = parseCount(d[2]); m.username = d[3]
+        const t = Date.parse(d[4] + ' UTC'); m.date = isNaN(t) ? null : t
+        m.caption = d[5].trim()
+    }
+    const t = title.match(/^(.+?)\s+on Instagram\b/i)
+    if (t) m.fullName = t[1].trim()
+    if (!m.caption) m.caption = (title.match(/on Instagram:\s*["“]?([\s\S]*?)["”]?$/i)?.[1] || '').trim()
+
+    // أرقام إضافية لو الصفحة فيها JSON داخلي
+    const num = re => { const v = String(html).match(re)?.[1]; return v != null ? Number(v) : null }
+    m.views = num(/"(?:play_count|video_view_count|video_play_count)":(\d+)/)
+    if (m.likes == null) m.likes = num(/"like_count":(\d+)/)
+    if (m.comments == null) m.comments = num(/"comment_count":(\d+)/)
+    if (!m.date) { const ts = num(/"taken_at(?:_timestamp)?":(\d{9,11})/); if (ts) m.date = ts * 1000 }
+    if (!m.username) m.username = String(html).match(/"username":"([^"]+)"/)?.[1] || null
+
+    return (m.username || m.fullName || m.caption || m.likes != null || m.views != null) ? m : null
+}
+
+async function metaFromOg(url) {
+    const r = await axios.get(url, {
+        headers: { 'User-Agent': 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uagent.php)', Accept: 'text/html', 'Accept-Language': 'en-US,en;q=0.9' },
+        timeout: 15000, maxRedirects: 5, validateStatus: () => true
+    })
+    if (r.status !== 200) throw new Error(`HTTP ${r.status}`)
+    const html = String(r.data)
+    const a = parseOgHtml(html), b = parseEmbedHtml(html)
+    const out = a && b ? mergeMeta(a, b) : (a || b)
+    if (!out) throw new Error(/login/i.test(html.slice(0, 5000)) ? 'صفحة تسجيل دخول' : 'مفيش og tags')
+    return out
+}
+
 // بيدمج المصادر: القيم الموجودة في الأول بتفضل، والناقص بيتكمّل من اللي بعده
 export const mergeMeta = (a, b) => {
     const o = { ...b }
@@ -387,22 +443,28 @@ export const mergeMeta = (a, b) => {
 }
 const isComplete = m => !!(m && m.username && m.date && (m.likes != null || m.views != null))
 
-// مبيفشلش أبداً: لو مفيش تفاصيل بيرجّع null والتحميل يكمّل
-async function getMeta(url) {
+// مبيفشلش أبداً: لو مفيش تفاصيل بيرجّع null والتحميل يكمّل. notes بتتملي بسبب فشل كل مصدر
+async function getMeta(url, notes = []) {
     const sources = [
-        async () => metaFromItem(await once('api:' + url, () => fetchApiItem(url))),
-        async () => metaFromYtdlp(await once('yt:' + url, () => ytdlpInfo(url)), url),
-        async () => metaFromIgexport(await once('igx:' + url, () => fetchIgexport(url))),
-        async () => metaFromEmbed(url)
+        ['ig-api', async () => metaFromItem(await once('api:' + url, () => fetchApiItem(url)))],
+        ['yt-dlp', async () => metaFromYtdlp(await once('yt:' + url, () => ytdlpInfo(url)), url)],
+        ['igexport', async () => metaFromIgexport(await once('igx:' + url, () => fetchIgexport(url)))],
+        ['og', () => metaFromOg(url)],
+        ['embed', () => metaFromEmbed(url)]
     ]
     let acc = null
-    for (const src of sources) {
+    for (const [name, src] of sources) {
         try {
             const m = await src()
-            if (m) acc = acc ? mergeMeta(acc, m) : m
+            if (!m) { notes.push(`${name}: مفيش بيانات`); continue }
+            acc = acc ? mergeMeta(acc, m) : m
+            console.log(`[Instagram] تفاصيل من ${name}`)
             if (isComplete(acc)) break
-        } catch {}
+        } catch (e) {
+            notes.push(`${name}: ${shortErr(e)}`)
+        }
     }
+    if (!isComplete(acc)) console.log('[Instagram] تفاصيل ناقصة:', notes.join(' | '))
     return acc
 }
 
@@ -425,7 +487,7 @@ export function ago(ms, now = Date.now()) {
     return 'دلوقتي'
 }
 
-export function buildCaption(meta, url, size) {
+export function buildCaption(meta, url, size, notes = []) {
     const lines = ['✧ *Instagram* ✧', '']
     if (meta) {
         const who = [meta.fullName && `*${meta.fullName}*`, meta.username && `@${meta.username}`].filter(Boolean).join(' ')
@@ -451,7 +513,10 @@ export function buildCaption(meta, url, size) {
         const cap = String(meta.caption || '').replace(/\n{3,}/g, '\n\n').trim()
         if (cap) lines.push('', `📝 ${cap.length > CAPTION_MAX ? cap.slice(0, CAPTION_MAX) + '…' : cap}`)
     }
-    else lines.push('⚠️ مقدرتش أجيب تفاصيل المنشور (جرّب تجدّد كوكيز إنستغرام)')
+    else {
+        lines.push('⚠️ مقدرتش أجيب تفاصيل المنشور')
+        if (notes.length) lines.push('🔧 ' + notes.slice(0, 5).join('\n🔧 '))
+    }
     lines.push('', `🔗 ${url}`)
     if (size) lines.push(`📦 ${(size / 1048576).toFixed(2)} MB`)
     lines.push('', `> ${FOOTER}`)
@@ -498,12 +563,12 @@ function cleanLinks(links) {
 }
 
 // بيبعت الملفات، وبيرجّع كام ملف اتبعت + أسباب الفشل (مع اسم الدومين)
-async function sendLinks(m, conn, links, meta, url) {
+async function sendLinks(m, conn, links, meta, url, notes = []) {
     let sent = 0
     const failed = []
     for (let i = 0; i < links.length; i++) {
         const mkCaption = size => sent === 0
-            ? buildCaption(meta, url, links.length === 1 ? size : 0)
+            ? buildCaption(meta, url, links.length === 1 ? size : 0, notes)
             : `📷 Instagram (${i + 1}/${links.length})`
         try {
             const { buffer, kind } = await download(links[i])
@@ -542,7 +607,8 @@ async function handleDownload(m, conn, url) {
     const react = async (emoji) => { try { await conn.sendMessage(m.chat, { react: { text: emoji, key: m.key } }) } catch {} }
     await react('⏳')
 
-    const metaP = getMeta(url) // بالتوازي مع التحميل
+    const notes = []
+    const metaP = getMeta(url, notes) // بالتوازي مع التحميل
     const errors = []
     let meta, sent = 0
 
@@ -564,7 +630,7 @@ async function handleDownload(m, conn, url) {
         console.log(`[Instagram] ${p.name}: ${links.length} رابط (${[...new Set(links.map(hostOf))].join(', ')})`)
 
         if (meta === undefined) meta = await metaP
-        const r = await sendLinks(m, conn, links, meta, url)
+        const r = await sendLinks(m, conn, links, meta, url, notes)
         if (r.sent) { sent = r.sent; console.log(`[Instagram] ✅ ${p.name} (${r.sent})`); break }
         errors.push(`${p.name}: ${r.failed.slice(0, 2).join(' | ') || 'فشل الإرسال'}`)
     }
