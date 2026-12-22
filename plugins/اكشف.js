@@ -11,6 +11,7 @@ import * as _baileys from '@whiskeysockets/baileys'
 
 const B = _baileys.downloadMediaMessage ? _baileys : (_baileys.default || _baileys)
 const proto = B.proto
+const { downloadContentFromMessage, prepareWAMessageMedia } = B
 
 if (!global._deletedMsgs) global._deletedMsgs = {}
 if (!global._msgCache)    global._msgCache    = {}
@@ -87,6 +88,59 @@ if (proto && !proto.Message.__soundCapture) {
     return _dec.call(this, buf, ...args)
   }
   proto.Message.__soundCapture = true
+}
+
+
+// تنزيل ستيكر الصوت والصوت بتاعه فورًا (قبل ما صاحبه يمسحه — واتساب بيشيل الميديا من سيرفراته بعد المسح،
+// وده سبب إن الستيكر كان بيرجع من غير صوت)
+const streamToBuf = async stream => { const c = []; for await (const x of stream) c.push(x); return Buffer.concat(c) }
+
+async function grabSoundSticker(raw) {
+  try {
+    const msgBytes = findTopField(raw, 1)
+    const stk = msgBytes && findTopField(msgBytes, 26)
+    const aud = stk && findTopField(stk, 26)
+    if (!aud) return null
+    const sm = proto.Message.StickerMessage.decode(stk)
+    const am = proto.Message.AudioMessage.decode(aud)
+    const sticker = await streamToBuf(await downloadContentFromMessage(sm, 'sticker'))
+    const audio = await streamToBuf(await downloadContentFromMessage(am, 'audio'))
+    if (sticker.length < 100 || audio.length < 100) return null
+    console.log(`[اكشف:صوت] اتحفظ ستيكر صوت: ستيكر ${sticker.length}B + صوت ${audio.length}B`)
+    return { sticker, audio }
+  } catch (e) {
+    console.error('[اكشف:صوت] فشل تنزيل الستيكر/الصوت:', e.message)
+    return null
+  }
+}
+
+// نفس طريقة بناء الرسالة في أمر ستيكر_صوت
+const varint = n => { const b = []; while (n > 127) { b.push((n & 127) | 128); n >>>= 7 } b.push(n); return Buffer.from(b) }
+const field = (num, buf) => Buffer.concat([varint((num << 3) | 2), varint(buf.length), buf])
+
+function buildAudioStickerPayload(stickerMsg, audioMsg) {
+  const native = proto.Message.fromObject({ audioStickerMessage: {} }).audioStickerMessage
+  if (native) return { audioStickerMessage: { message: { stickerMessage: { ...stickerMsg, audioMessage: audioMsg } } } }
+  const stickerBytes = proto.Message.StickerMessage.encode(stickerMsg).finish()
+  const audioBytes = proto.Message.AudioMessage.encode(audioMsg).finish()
+  const stickerWithAudio = Buffer.concat([stickerBytes, field(26, audioBytes)])
+  return { __rawAudioSticker: field(1, field(26, stickerWithAudio)) }
+}
+
+// بيرجّع ستيكر الصوت: يعيد رفع الستيكر والصوت (زي ستيكر_صوت بالظبط)، ولو مفيش ميديا محفوظة يبعت البايتات الخام
+async function sendSoundSticker(conn, chatId, msg, quoted) {
+  if (msg.ss) {
+    const stickerMedia = await prepareWAMessageMedia({ sticker: msg.ss.sticker }, { upload: conn.waUploadToServer })
+    const audioMedia = await prepareWAMessageMedia(
+      { audio: msg.ss.audio, mimetype: 'audio/ogg; codecs=opus', ptt: false },
+      { upload: conn.waUploadToServer }
+    )
+    const sm = { ...stickerMedia.stickerMessage }
+    const am = { ...audioMedia.audioMessage, seconds: audioMedia.audioMessage.seconds || 10 }
+    return conn.relayMessage(chatId, buildAudioStickerPayload(sm, am), { quoted })
+  }
+  console.log('[اكشف:صوت] مفيش ميديا محفوظة، هبعت البايتات الخام')
+  return conn.relayMessage(chatId, { __rawAudioSticker: msg.raw }, { quoted })
 }
 
 function takeRawSound() {
@@ -264,7 +318,7 @@ const handler = async (m, { conn, isROwner }) => {
       const header = `*${n}.* 🔊 ستيكر بصوت محذوف\n${showWho ? `👤 ${who}\n` : ''}🕐 ${time}`
       try {
         await sendText(header, mentionList)
-        await conn.relayMessage(chatId, { __rawAudioSticker: msg.raw }, { quoted: m })
+        await sendSoundSticker(conn, chatId, msg, m)
         await new Promise(r => setTimeout(r, 700))
       } catch (e) {
         console.error('[اكشف send soundsticker]', e.message)
@@ -355,11 +409,12 @@ const toBuf = w => (!w ? null : typeof w === 'string' ? Buffer.from(w, 'base64')
 // لو الميديا في الذاكرة عدّت الحد، بنشيل ميديا أقدم الرسايل (اللي لسه ما اتمسحتش)
 function enforceMediaBudget() {
   const entries = Object.values(global._msgCache)
-  let total = entries.reduce((a, e) => a + (e.media?.length || 0), 0)
+  let total = entries.reduce((a, e) => a + (e.media?.length || 0) + (e.ss ? e.ss.sticker.length + e.ss.audio.length : 0), 0)
   if (total <= MEDIA_BUDGET) return
   for (const e of entries) {            // الأقدم الأول
     if (total <= MEDIA_BUDGET) break
     if (e.media && !e.deleted) { total -= e.media.length; e.media = null }
+    if (e.ss && !e.deleted) { total -= e.ss.sticker.length + e.ss.audio.length; e.ss = null }
   }
 }
 
@@ -439,9 +494,10 @@ handler.before = async function (m, { conn } = {}) {
 
     // 🔊 ستيكر بصوت: المكتبة بتشوفه رسالة فاضية، فنربطه بالبايتات الخام اللي مسكناها قبل الفك
     let rawSound = null
+    let ss = null
     if (!m.fromMe && !innerKey(actualMsg)) {
       rawSound = takeRawSound()
-      if (rawSound) type = 'soundsticker'
+      if (rawSound) { type = 'soundsticker'; ss = await grabSoundSticker(rawSound) }
     }
 
     // رسايل فاضية (ريأكشن وغيره) مالهاش لازم
@@ -471,6 +527,7 @@ handler.before = async function (m, { conn } = {}) {
       caption: String(caption).slice(0, 300),
       type,
       raw:     rawSound || undefined,
+      ss:      ss || undefined,
       label:   type === 'other' ? labelOf(actualType) : undefined,
       media,
       mime:    inner.mimetype,
