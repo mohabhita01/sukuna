@@ -1,81 +1,416 @@
-// plugins/انستا_بروفايل.js
-// 📸 بيانات بروفايل انستجرام العام عن طريق Prexzy API (igstalkV2)
-//   .انستا <اليوزر>      (أو .igstalk / .ig)    مثال: .انستا mohab
+// plugins/انستا.js
+// ✧ Instagram Downloader 🎬 (v6) — تحميل المنشور + تفاصيله
+//   .انستا <رابط بوست / ريل / ألبوم>   ← بينزّل الميديا ويجيب التفاصيل (صاحب الحساب، لايكات، كومنتات، مشاهدات، تاريخ، كابشن...)
+//   .انستا <يوزر>                       ← بيفتح بروفايل الحساب (من ig.js)
+// الترتيب: API بالكوكيز ← yt-dlp ← instagram-url-direct ← saveig ← btch
+// التفاصيل بتتجاب بالتوازي مع التحميل، ولو فشلت التحميل بيكمّل عادي.
 
 import axios from 'axios'
+import fs from 'fs'
+import os from 'os'
+import path from 'path'
+import { execFile } from 'child_process'
 
-const API = 'https://prexzyapis.com/stalk/igstalkV2'
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36'
+const IG_APP_UA = 'Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 458229237)'
+const IG_APP_ID = '936619743392459'
+
+const MAX_ITEMS = 10          // أقصى عدد ملفات في الألبوم
+const MAX_MB = 90             // أكبر ملف نبعته
+const CAPTION_MAX = 500       // أقصى طول للكابشن الأصلي في الرد
 const FOOTER = '⛩️ SUKUNA BOT ⛩️'
-const PARAM_NAMES = [process.env.IGSTALK_PARAM, 'username', 'user', 'q', 'name', 'query'].filter(Boolean)
 
-// شكل الرد مش معروف، فبنقرا الحقول بأكتر من اسم محتمل
-const pick = (o, keys) => { for (const k of keys) if (o?.[k] !== undefined && o[k] !== null && o[k] !== '') return o[k]; return null }
-const num = v => (v == null ? '—' : isNaN(Number(v)) ? String(v) : Number(v).toLocaleString('en-US'))
+const send = (conn, chat, text, quoted) => conn.sendMessage(chat, { text }, { quoted })
+const fmt = n => n == null || isNaN(Number(n)) ? null : n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'K' : String(n)
 
-async function stalk(user) {
-  let lastErr = 'مفيش رد'
-  for (const key of PARAM_NAMES) {
+const SKIP_KEYS = /thumb|preview|cover|avatar|profile|poster|icon|logo/i
+
+export function extractMedia(data) {
+    const found = new Set()
+    const walk = (node, key = '') => {
+        if (node == null) return
+        if (typeof node === 'string') {
+            if (/^https?:\/\//i.test(node) && !SKIP_KEYS.test(key)) found.add(node.replace(/&amp;/g, '&'))
+            return
+        }
+        if (Array.isArray(node)) return node.forEach(x => walk(x, key))
+        if (typeof node === 'object') for (const [k, v] of Object.entries(node)) walk(v, k)
+    }
+    walk(data)
+    return [...found]
+}
+
+export function extractFromHtml(html) {
+    const out = new Set()
+    for (const m of String(html).matchAll(/download-items__btn[^>]*>\s*<a[^>]*href="([^"]+)"/g)) out.add(m[1].replace(/&amp;/g, '&'))
+    if (!out.size) {
+        for (const m of String(html).matchAll(/<a[^>]+href="(https?:\/\/[^"]+)"/g)) {
+            const u = m[1].replace(/&amp;/g, '&')
+            if (/\.(mp4|jpg|jpeg|png|webp)(\?|$)|dl\.|download|cdn/i.test(u)) out.add(u)
+        }
+    }
+    return [...out]
+}
+
+const snippet = d => {
+    try { return (typeof d === 'string' ? d : JSON.stringify(d)).replace(/\s+/g, ' ').slice(0, 110) } catch { return '' }
+}
+
+// ━━━ كاش صغير عشان نفس الطلب ما يتنفذش مرتين (التحميل + التفاصيل) ━━━
+const memo = new Map()
+function once(key, fn, ttl = 60000) {
+    const now = Date.now()
+    for (const [k, v] of memo) if (now - v.t > ttl) memo.delete(k)
+    const hit = memo.get(key)
+    if (hit) return hit.p
+    const p = fn()
+    memo.set(key, { t: now, p })
+    p.catch(() => memo.delete(key))
+    return p
+}
+
+// ━━━ الكوكيز ━━━
+// IG_COOKIES = "sessionid=...; csrftoken=...; ds_user_id=..."  أو ملف ig_cookies.txt (Netscape)
+function getCookieString() {
+    const raw = (process.env.IG_COOKIES || '').trim()
+    if (raw.includes('sessionid=')) return raw
+
+    const local = path.join(process.cwd(), 'ig_cookies.txt')
+    const src = raw && raw.includes('\t') ? raw : (fs.existsSync(local) ? fs.readFileSync(local, 'utf8') : '')
+    if (!src) return ''
+
+    const pairs = []
+    for (const line of src.split('\n')) {
+        const l = line.replace(/^#HttpOnly_/, '').trim()
+        if (!l || l.startsWith('#')) continue
+        const p = l.split('\t')
+        if (p.length >= 7 && /instagram\.com$/i.test(p[0].replace(/^\./, ''))) pairs.push(`${p[5]}=${p[6]}`)
+    }
+    return pairs.join('; ')
+}
+
+// ━━━ الرابط ━━━
+const IG_LINK = /https?:\/\/(?:www\.)?(?:instagram\.com|instagr\.am)\/[^\s]+/i
+
+export function extractLink(s) {
+    const mt = String(s || '').match(IG_LINK)
+    if (!mt) return null
     try {
-      const r = await axios.get(API, { params: { [key]: user }, timeout: 25000, validateStatus: () => true })
-      const d = r.data
-      const p = d?.data?.user || d?.data || d?.result
-      if (d?.status && p && typeof p === 'object') return p
-      lastErr = d?.message || d?.error || `HTTP ${r.status}`
-      console.log(`[انستا] ${key} ->`, JSON.stringify(d).slice(0, 300))
-      if (r.status === 429) break
-    } catch (e) { lastErr = e.message }
-  }
-  throw new Error(lastErr)
+        const u = new URL(mt[0].replace(/[)\]>.,!؟،]+$/, ''))
+        u.search = ''
+        u.hash = ''
+        return u.href
+    } catch { return null }
 }
 
-const handler = async (m, { conn, args, usedPrefix = '.', command }) => {
-  const reply = text => conn.sendMessage(m.chat, { text }, { quoted: m })
-  let user = String((args || [])[0] || '').trim()
-  if (!user) return reply(`📸 *بروفايل انستجرام*\n\nاكتب:\n*${usedPrefix}${command} <اليوزر>*\n\nمثال:\n*${usedPrefix}${command} mohab*\n\n> ${FOOTER}`)
-
-  const mt = user.match(/instagram\.com\/([\w.]+)/i)
-  if (mt) user = mt[1]
-  user = user.replace(/^@/, '')
-  if (!/^[\w.]{1,30}$/.test(user)) return reply('❌ اليوزر غير صحيح.')
-
-  try { await m.react?.('⏳') } catch {}
-  try {
-    const p = await stalk(user)
-    const name = pick(p, ['full_name', 'fullName', 'name', 'nickname'])
-    const uname = pick(p, ['username', 'userName', 'user']) || user
-    const bio = pick(p, ['biography', 'bio', 'description'])
-    const followers = pick(p, ['followers', 'follower_count', 'followersCount', 'edge_followed_by'])
-    const following = pick(p, ['following', 'following_count', 'followingCount', 'edge_follow'])
-    const posts = pick(p, ['posts', 'post_count', 'media_count', 'postsCount', 'edge_owner_to_timeline_media'])
-    const priv = pick(p, ['is_private', 'isPrivate', 'private'])
-    const verified = pick(p, ['is_verified', 'isVerified', 'verified'])
-    const img = pick(p, ['profile_pic_url_hd', 'profile_pic_url', 'profilePic', 'profile_picture', 'avatar', 'image', 'pfp'])
-    const n = v => (v && typeof v === 'object' ? v.count : v)
-
-    const caption =
-`📸 *بروفايل انستجرام*
-
-👤 *الاسم:* ${name || '—'}${verified ? ' ✔️' : ''}
-🔖 *اليوزر:* @${uname}
-👥 *المتابعين:* ${num(n(followers))}
-➡️ *بيتابع:* ${num(n(following))}
-🖼️ *المنشورات:* ${num(n(posts))}
-${priv != null ? `🔒 *الحساب:* ${priv ? 'خاص' : 'عام'}\n` : ''}📝 *البايو:* ${bio ? String(bio).slice(0, 400) : 'مفيش بايو'}
-🔗 https://instagram.com/${uname}
-
-> ${FOOTER}`
-    if (img && /^https?:/i.test(img)) {
-      try { await conn.sendMessage(m.chat, { image: { url: img }, caption }, { quoted: m }) }
-      catch { await reply(caption) }
-    } else await reply(caption)
-    try { await m.react?.('✅') } catch {}
-  } catch (e) {
-    try { await m.react?.('❌') } catch {}
-    reply(`❌ مش لاقي الحساب أو حصل خطأ: ${e.message}\n\n> ${FOOTER}`)
-  }
+// ━━━ shortcode → media id ━━━
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+const shortcodeToId = (sc) => {
+    let id = 0n
+    for (const c of sc) id = id * 64n + BigInt(B64.indexOf(c))
+    return id.toString()
+}
+const parseIgUrl = (url) => String(url).match(/instagram\.com\/(?:[^/?#]+\/)?(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/i)
+const isProfileLink = (url) => {
+    try {
+        const seg = new URL(url).pathname.split('/').filter(Boolean)
+        return seg.length >= 1 && !['p', 'reel', 'reels', 'tv', 'stories', 's', 'share'].includes(seg[0].toLowerCase()) && seg.length <= 1
+    } catch { return false }
 }
 
-handler.command = /^(igstalk|بروفايل_انستا)$/i
-handler.help = ['انستا <اليوزر>']
-handler.tags = ['tools']
+// ━━━ API إنستجرام بالكوكيز (بيرجّع المنشور كامل) ━━━
+async function fetchApiItem(url) {
+    const cookie = getCookieString()
+    if (!cookie) throw new Error('مفيش كوكيز (حط IG_COOKIES)')
+    const mm = parseIgUrl(url)
+    if (!mm) throw new Error('الرابط مش منشور/ريل (ستوري غير مدعوم هنا)')
+
+    const csrf = /csrftoken=([^;]+)/.exec(cookie)?.[1] || ''
+    let r
+    try {
+        r = await axios.get(`https://i.instagram.com/api/v1/media/${shortcodeToId(mm[1])}/info/`, {
+            headers: {
+                'User-Agent': IG_APP_UA,
+                'X-IG-App-ID': IG_APP_ID,
+                'X-CSRFToken': csrf,
+                Cookie: cookie,
+                Accept: '*/*'
+            },
+            timeout: 25000
+        })
+    } catch (e) {
+        const s = e.response?.status
+        if (s === 400 || s === 401 || s === 403) throw new Error(`HTTP ${s} — الكوكيز منتهية أو الحساب متقيّد`)
+        if (s === 404) throw new Error('المنشور مش موجود أو private')
+        throw e
+    }
+
+    const item = r.data?.items?.[0]
+    if (!item) throw new Error('رد فاضي: ' + snippet(r.data))
+    return item
+}
+
+const viaApi = async (url) => {
+    const item = await once('api:' + url, () => fetchApiItem(url))
+    const pick = (it) => it.video_versions?.[0]?.url || it.image_versions2?.candidates?.[0]?.url
+    const nodes = item.carousel_media?.length ? item.carousel_media : [item]
+    const links = nodes.map(pick).filter(Boolean)
+    if (!links.length) throw new Error('مفيش روابط في الرد')
+    return links
+}
+
+// ━━━ yt-dlp (بنجيب JSON واحد منه: روابط + تفاصيل) ━━━
+function ytdlpInfo(url) {
+    return new Promise((resolve, reject) => {
+        const raw = (process.env.IG_COOKIES || '').trim()
+        const headerMode = raw.includes('sessionid=') && !raw.includes('\t')
+        let tmp = null
+        const cookieArgs = []
+
+        if (headerMode) {
+            cookieArgs.push('--add-header', `Cookie:${raw}`)
+        } else {
+            tmp = path.join(os.tmpdir(), `igcookies_${process.pid}_${Date.now()}.txt`)
+            const local = path.join(process.cwd(), 'ig_cookies.txt')
+            if (raw) fs.writeFileSync(tmp, raw)
+            else if (fs.existsSync(local)) fs.copyFileSync(local, tmp)
+            else tmp = null
+            if (tmp) cookieArgs.push('--cookies', tmp)
+        }
+
+        execFile('yt-dlp', ['-J', '-f', 'b/best', '--no-warnings', ...cookieArgs, url], { timeout: 60000, maxBuffer: 32 * 1024 * 1024 }, (err, stdout, stderr) => {
+            if (tmp) { try { fs.unlinkSync(tmp) } catch {} }
+            if (err) return reject(new Error(err.code === 'ENOENT' ? 'yt-dlp مش موجود في PATH' : (String(stderr || err.message).split('\n').find(l => /ERROR/.test(l)) || err.message).slice(0, 140)))
+            try { resolve(JSON.parse(stdout)) } catch { reject(new Error('yt-dlp: رد غير مفهوم')) }
+        })
+    })
+}
+
+const ytdlp = async (url) => {
+    const info = await once('yt:' + url, () => ytdlpInfo(url))
+    const nodes = info._type === 'playlist' ? (info.entries || []) : [info]
+    const links = nodes.map(n => n?.url || n?.formats?.at(-1)?.url).filter(u => /^https?:\/\//.test(u || ''))
+    if (!links.length) throw new Error('yt-dlp: مفيش روابط')
+    return links
+}
+
+const viaPackage = (pkg, call) => async (url) => {
+    let mod
+    try { mod = await import(pkg) } catch (e) {
+        throw new Error(e?.code === 'ERR_MODULE_NOT_FOUND' ? `${pkg} مش متثبتة (npm i ${pkg})` : `${pkg}: ${String(e?.message).slice(0, 100)}`)
+    }
+    const data = await call(mod, url)
+    const links = extractMedia(data)
+    if (!links.length) throw new Error('مفيش روابط: ' + snippet(data))
+    return links
+}
+
+const ajaxSearch = (host) => async (url) => {
+    const r = await axios.post(`https://${host}/api/ajaxSearch`,
+        new URLSearchParams({ q: url, t: 'media', lang: 'en' }).toString(),
+        { headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': UA, Origin: `https://${host}`, Referer: `https://${host}/` }, timeout: 25000 })
+    const html = r.data?.data
+    if (typeof html !== 'string' || !html) throw new Error('رد فاضي: ' + snippet(r.data))
+    if (html.startsWith('eval(')) throw new Error('الموقع بقى يرجّع كود مشفّر (محتاج فك)')
+    const links = extractFromHtml(html)
+    if (!links.length) throw new Error('مفيش روابط في الـ HTML: ' + snippet(html))
+    return links
+}
+
+const PROVIDERS = [
+    { name: 'ig-api', run: viaApi },
+    { name: 'yt-dlp', run: ytdlp },
+    { name: 'instagram-url-direct', run: viaPackage('instagram-url-direct', (m, u) => (m.instagramGetUrl || m.default?.instagramGetUrl || m.default || m)(u)) },
+    { name: 'saveig', run: ajaxSearch('v3.saveig.app') },
+    { name: 'btch', run: viaPackage('btch-downloader', (m, u) => (m.igdl || m.default?.igdl)(u)) },
+]
+
+const shortErr = e => e.response?.status ? `HTTP ${e.response.status}` : (e.code || e.message || 'unknown').toString().slice(0, 140)
+
+// ━━━ التفاصيل ━━━
+// الشكل الموحّد: { type, count, username, fullName, verified, caption, likes, comments, views, date(ms), duration(s), location, music }
+export function metaFromItem(item) {
+    const nodes = item.carousel_media?.length ? item.carousel_media : null
+    const type = nodes ? 'carousel' : item.product_type === 'clips' ? 'reel' : item.media_type === 2 ? 'video' : 'photo'
+    const music = item.clips_metadata?.music_info?.music_asset_info
+    return {
+        type,
+        count: nodes?.length || 1,
+        username: item.user?.username || null,
+        fullName: item.user?.full_name || null,
+        verified: !!item.user?.is_verified,
+        caption: item.caption?.text || '',
+        likes: item.like_and_view_counts_disabled ? null : (item.like_count ?? null),
+        comments: item.comment_count ?? null,
+        views: item.play_count ?? item.view_count ?? item.ig_play_count ?? null,
+        date: item.taken_at ? item.taken_at * 1000 : null,
+        duration: item.video_duration ? Math.round(item.video_duration) : null,
+        location: item.location?.name || null,
+        music: music ? [music.title, music.display_artist].filter(Boolean).join(' - ') || null : null
+    }
+}
+
+export function metaFromYtdlp(info, url = '') {
+    const entries = info._type === 'playlist' ? (info.entries || []) : []
+    const first = entries[0] || {}
+    const g = k => info[k] ?? first[k] ?? null
+    const duration = g('duration')
+    const type = entries.length > 1 ? 'carousel'
+        : /\/reels?\//i.test(url) ? 'reel'
+        : duration ? 'video' : 'photo'
+    return {
+        type,
+        count: entries.length || 1,
+        username: g('uploader_id') || g('channel'),
+        fullName: g('uploader') || g('channel'),
+        verified: false,
+        caption: g('description') || g('title') || '',
+        likes: g('like_count'),
+        comments: g('comment_count'),
+        views: g('view_count'),
+        date: g('timestamp') ? g('timestamp') * 1000 : null,
+        duration: duration ? Math.round(duration) : null,
+        location: null,
+        music: null
+    }
+}
+
+// مبيفشلش أبداً: لو مفيش تفاصيل بيرجّع null والتحميل يكمّل
+async function getMeta(url) {
+    try { return metaFromItem(await once('api:' + url, () => fetchApiItem(url))) } catch {}
+    try { return metaFromYtdlp(await once('yt:' + url, () => ytdlpInfo(url)), url) } catch {}
+    return null
+}
+
+const TYPES = { reel: '🎬 ريل', video: '🎞️ فيديو', photo: '📷 صورة', carousel: '🖼️ ألبوم' }
+
+export function buildCaption(meta, url, size) {
+    const lines = ['✧ *Instagram* ✧', '']
+    if (meta) {
+        const who = [meta.fullName && `*${meta.fullName}*`, meta.username && `@${meta.username}`].filter(Boolean).join(' ')
+        if (who) lines.push(`👤 ${who}${meta.verified ? ' ✔️' : ''}`)
+        if (TYPES[meta.type]) lines.push(`📌 ${TYPES[meta.type]}${meta.type === 'carousel' ? ` (${meta.count})` : ''}`)
+
+        const stats = [
+            fmt(meta.likes) && `❤️ ${fmt(meta.likes)}`,
+            fmt(meta.comments) && `💬 ${fmt(meta.comments)}`,
+            fmt(meta.views) && `👁️ ${fmt(meta.views)}`
+        ].filter(Boolean)
+        if (stats.length) lines.push(stats.join(' | '))
+
+        const when = [
+            meta.date && `📅 ${new Date(meta.date).toISOString().slice(0, 10)}`,
+            meta.duration && `⏱️ ${meta.duration}s`
+        ].filter(Boolean)
+        if (when.length) lines.push(when.join(' | '))
+
+        if (meta.location) lines.push(`📍 ${meta.location}`)
+        if (meta.music) lines.push(`🎵 ${meta.music}`)
+
+        const cap = String(meta.caption || '').replace(/\n{3,}/g, '\n\n').trim()
+        if (cap) lines.push('', `📝 ${cap.length > CAPTION_MAX ? cap.slice(0, CAPTION_MAX) + '…' : cap}`)
+    }
+    lines.push('', `🔗 ${url}`)
+    if (size) lines.push(`📦 ${(size / 1048576).toFixed(2)} MB`)
+    lines.push('', `> ${FOOTER}`)
+    return lines.join('\n')
+}
+
+// ━━━ تحميل ━━━
+export function sniff(buf, mime = '') {
+    if (mime.startsWith('video/')) return 'video'
+    if (mime.startsWith('image/')) return 'image'
+    if (buf.length > 12 && buf.slice(4, 8).toString() === 'ftyp') return 'video'
+    if (buf[0] === 0xFF && buf[1] === 0xD8) return 'image'
+    if (buf[0] === 0x89 && buf.slice(1, 4).toString() === 'PNG') return 'image'
+    if (buf.slice(0, 4).toString() === 'RIFF' && buf.slice(8, 12).toString() === 'WEBP') return 'image'
+    return null
+}
+
+async function download(url) {
+    const r = await axios.get(url, { headers: { 'User-Agent': UA, Accept: '*/*' }, timeout: 90000, responseType: 'arraybuffer', maxRedirects: 10, maxContentLength: MAX_MB * 1048576 })
+    const buffer = Buffer.from(r.data)
+    return { buffer, kind: sniff(buffer, String(r.headers['content-type'] || '')) }
+}
+
+async function handleDownload(m, conn, url) {
+    const react = async (emoji) => { try { await conn.sendMessage(m.chat, { react: { text: emoji, key: m.key } }) } catch {} }
+    await react('⏳')
+
+    const metaP = getMeta(url) // بالتوازي مع التحميل
+
+    let links = []
+    const errors = []
+    for (const p of PROVIDERS) {
+        try {
+            links = await p.run(url)
+            console.log(`[Instagram] ✅ ${p.name} (${links.length})`)
+            break
+        } catch (e) {
+            const msg = `${p.name}: ${shortErr(e)}`
+            errors.push(msg)
+            console.error(`[Instagram] ❌ ${msg}`)
+        }
+    }
+
+    if (!links.length) {
+        await react('❌')
+        return send(conn, m.chat,
+            `❌ فشل تحميل الرابط\nتأكد إن المنشور مش private\n\n🔧 *تفاصيل (للمطور):*\n${errors.map(e => `• ${e}`).join('\n')}`, m)
+    }
+
+    links = links.slice(0, MAX_ITEMS)
+    const meta = await metaP
+    let sent = 0
+    for (let i = 0; i < links.length; i++) {
+        try {
+            const { buffer, kind } = await download(links[i])
+            if (buffer.length < 500 || !kind) continue
+            const caption = sent === 0
+                ? buildCaption(meta, url, links.length === 1 ? buffer.length : 0)
+                : `📷 Instagram (${i + 1}/${links.length})`
+            if (kind === 'video') {
+                await conn.sendMessage(m.chat, { video: buffer, mimetype: 'video/mp4', caption }, { quoted: m })
+            } else {
+                await conn.sendMessage(m.chat, { image: buffer, caption }, { quoted: m })
+            }
+            sent++
+        } catch (e) {
+            console.error(`[Instagram] send error: ${shortErr(e)}`)
+        }
+    }
+
+    if (!sent) {
+        await react('❌')
+        return send(conn, m.chat, '❌ لقيت الروابط بس تعذّر تحميل الملفات، حاول مرة أخرى', m)
+    }
+    await react('✅')
+}
+
+// ━━━ الأمر ━━━
+let handler = async (m, ctx) => {
+    const { conn, text, usedPrefix, command } = ctx
+    const input = (text || '').trim()
+
+    // الرابط من الرسالة، أو من رسالة اتعمل لها رد
+    const url = extractLink(input) || extractLink(m.quoted?.text) || extractLink(m.quoted?.caption)
+
+    if (url && !isProfileLink(url)) return handleDownload(m, conn, url)
+
+    // يوزر أو رابط بروفايل → بروفايل الحساب (ig.js)
+    if (input) {
+        try {
+            const mod = await import('./ig.js')
+            if (typeof mod.default === 'function') return await mod.default(m, ctx)
+        } catch (e) { console.error('[Instagram] profile:', e?.message) }
+    }
+
+    return send(conn, m.chat,
+        `📷 *Instagram*\n\n• تحميل منشور/ريل/ألبوم مع التفاصيل:\n${usedPrefix}${command} https://www.instagram.com/reel/...\n\n• بروفايل حساب:\n${usedPrefix}${command} username\n\n💡 تقدر كمان ترد على رسالة فيها رابط بالأمر.`, m)
+}
+
+handler.help = ['انستا <رابط>']
+handler.tags = ['downloader']
+handler.command = /^(انستا|انستجرام|instagram|ig)$/i
+
 export default handler
