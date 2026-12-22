@@ -224,14 +224,20 @@ const ajaxSearch = (host) => async (url) => {
 }
 
 // igexport: نفس الخدمة اللي شغّالة في أمر ايديت (فيديو/ريلز بس)
-const viaIgexport = async (url) => {
+const fetchIgexport = async (url) => {
     const r = await axios.get('https://igexport.com/api/ig-reels/', {
         params: { url, videoOnly: 1 },
         headers: { 'User-Agent': UA, Accept: 'application/json', Referer: 'https://igexport.com/ar/video-download/', Origin: 'https://igexport.com' },
         timeout: 30000
     })
-    const v = r.data?.media?.videoUrl
-    if (!r.data?.ok || !v) throw new Error('رد غير متوقع: ' + snippet(r.data))
+    try { console.log('[Instagram] igexport keys:', Object.keys(r.data || {}), Object.keys(r.data?.media || {})) } catch {}
+    return r.data
+}
+
+const viaIgexport = async (url) => {
+    const d = await once('igx:' + url, () => fetchIgexport(url))
+    const v = d?.media?.videoUrl
+    if (!d?.ok || !v) throw new Error('رد غير متوقع: ' + snippet(d))
     return [v]
 }
 
@@ -293,14 +299,131 @@ export function metaFromYtdlp(info, url = '') {
     }
 }
 
-// مبيفشلش أبداً: لو مفيش تفاصيل بيرجّع null والتحميل يكمّل
-async function getMeta(url) {
-    try { return metaFromItem(await once('api:' + url, () => fetchApiItem(url))) } catch {}
-    try { return metaFromYtdlp(await once('yt:' + url, () => ytdlpInfo(url)), url) } catch {}
+// ━━━ تفاصيل من رد igexport (شكل الرد مش موثّق، فبندوّر على الحقول بأكتر من اسم) ━━━
+const toNum = v => {
+    if (v == null || typeof v === 'object') return null
+    const n = Number(String(v).replace(/[, ]/g, ''))
+    return isNaN(n) ? null : n
+}
+const toMs = v => {
+    if (v == null || typeof v === 'object') return null
+    const n = Number(v)
+    if (!isNaN(n) && n > 1e9) return n > 1e12 ? n : n * 1000
+    const t = Date.parse(String(v))
+    return isNaN(t) ? null : t
+}
+function findKey(obj, re, depth = 0) {
+    if (!obj || typeof obj !== 'object' || depth > 5) return null
+    for (const [k, v] of Object.entries(obj)) {
+        if (re.test(k) && v != null && v !== '') {
+            if (typeof v !== 'object') return v
+            if (typeof v.text === 'string') return v.text
+            if (typeof v.count !== 'undefined') return v.count
+        }
+    }
+    for (const v of Object.values(obj)) {
+        const f = typeof v === 'object' ? findKey(v, re, depth + 1) : null
+        if (f != null) return f
+    }
     return null
 }
 
+export function metaFromIgexport(d) {
+    if (!d || typeof d !== 'object') return null
+    const m = {
+        type: 'reel', count: 1, verified: false, location: null, music: null,
+        username: findKey(d, /^(username|user_?name|owner_?username|author_?username)$/i),
+        fullName: findKey(d, /^(full_?name|owner_?name|author_?name|nickname)$/i),
+        caption: findKey(d, /^(caption|title|description)$/i) || '',
+        likes: toNum(findKey(d, /^(like_?count|likes?|digg_?count)$/i)),
+        comments: toNum(findKey(d, /^(comment_?count|comments?)$/i)),
+        views: toNum(findKey(d, /^(play_?count|view_?count|views?|video_?view_?count)$/i)),
+        date: toMs(findKey(d, /^(taken_?at(_timestamp)?|timestamp|created_?(at|time)|publish(ed)?_?(at|date)|date)$/i)),
+        duration: toNum(findKey(d, /^(video_)?duration$/i))
+    }
+    if (m.duration) m.duration = Math.round(m.duration)
+    return (m.username || m.caption || m.likes != null || m.views != null || m.date) ? m : null
+}
+
+// ━━━ تفاصيل من صفحة الـ embed العامة (من غير كوكيز) — محاولة أخيرة، والشكل بيتغيّر كتير ━━━
+export function parseEmbedHtml(html) {
+    const h = String(html).replace(/\\"/g, '"').replace(/\\\//g, '/')
+    const g = re => h.match(re)?.[1]
+    const n = re => { const v = g(re); return v != null ? Number(v) : null }
+    const dec = t => { try { return JSON.parse(`"${t}"`) } catch { return t } }
+    const username = g(/"username":"([^"]+)"/) || g(/class="UsernameText"[^>]*>([^<]+)</)
+    if (!username) return null
+    const capRaw = g(/"edge_media_to_caption":\{"edges":\[\{"node":\{"text":"((?:[^"\\]|\\.)*)"/)
+    const isVideo = g(/"is_video":(true|false)/) === 'true'
+    const duration = n(/"video_duration":([\d.]+)/)
+    return {
+        type: isVideo ? 'reel' : 'photo', count: 1, verified: g(/"is_verified":(true|false)/) === 'true',
+        username,
+        fullName: (g(/"full_name":"((?:[^"\\]|\\.)*)"/) && dec(g(/"full_name":"((?:[^"\\]|\\.)*)"/))) || null,
+        caption: capRaw ? dec(capRaw) : '',
+        likes: n(/"edge_media_preview_like":\{"count":(\d+)/) ?? n(/"like_count":(\d+)/),
+        comments: n(/"edge_media_(?:preview_comment|to_(?:parent_)?comment)":\{"count":(\d+)/) ?? n(/"comment_count":(\d+)/),
+        views: n(/"video_view_count":(\d+)/) ?? n(/"video_play_count":(\d+)/),
+        date: n(/"taken_at_timestamp":(\d+)/) ? n(/"taken_at_timestamp":(\d+)/) * 1000 : null,
+        duration: duration ? Math.round(duration) : null,
+        location: null, music: null
+    }
+}
+
+async function metaFromEmbed(url) {
+    const mm = parseIgUrl(url)
+    if (!mm) return null
+    const r = await axios.get(`https://www.instagram.com/p/${mm[1]}/embed/captioned/`, {
+        headers: { 'User-Agent': UA, Accept: 'text/html', 'Accept-Language': 'en-US,en;q=0.9' }, timeout: 12000
+    })
+    return parseEmbedHtml(r.data)
+}
+
+// بيدمج المصادر: القيم الموجودة في الأول بتفضل، والناقص بيتكمّل من اللي بعده
+export const mergeMeta = (a, b) => {
+    const o = { ...b }
+    for (const k of Object.keys(a)) if (a[k] != null && a[k] !== '' && a[k] !== false) o[k] = a[k]
+    return o
+}
+const isComplete = m => !!(m && m.username && m.date && (m.likes != null || m.views != null))
+
+// مبيفشلش أبداً: لو مفيش تفاصيل بيرجّع null والتحميل يكمّل
+async function getMeta(url) {
+    const sources = [
+        async () => metaFromItem(await once('api:' + url, () => fetchApiItem(url))),
+        async () => metaFromYtdlp(await once('yt:' + url, () => ytdlpInfo(url)), url),
+        async () => metaFromIgexport(await once('igx:' + url, () => fetchIgexport(url))),
+        async () => metaFromEmbed(url)
+    ]
+    let acc = null
+    for (const src of sources) {
+        try {
+            const m = await src()
+            if (m) acc = acc ? mergeMeta(acc, m) : m
+            if (isComplete(acc)) break
+        } catch {}
+    }
+    return acc
+}
+
 const TYPES = { reel: '🎬 ريل', video: '🎞️ فيديو', photo: '📷 صورة', carousel: '🖼️ ألبوم' }
+
+const AGO = [
+    [31536000, 'سنة', 'سنتين', 'سنين'],
+    [2592000, 'شهر', 'شهرين', 'شهور'],
+    [86400, 'يوم', 'يومين', 'أيام'],
+    [3600, 'ساعة', 'ساعتين', 'ساعات'],
+    [60, 'دقيقة', 'دقيقتين', 'دقايق']
+]
+export function ago(ms, now = Date.now()) {
+    const sec = Math.floor((now - ms) / 1000)
+    if (!(sec >= 60)) return 'دلوقتي'
+    for (const [size, one, two, many] of AGO) {
+        const n = Math.floor(sec / size)
+        if (n >= 1) return n === 1 ? `قبل ${one}` : n === 2 ? `قبل ${two}` : `قبل ${n} ${n <= 10 ? many : one}`
+    }
+    return 'دلوقتي'
+}
 
 export function buildCaption(meta, url, size) {
     const lines = ['✧ *Instagram* ✧', '']
@@ -317,7 +440,7 @@ export function buildCaption(meta, url, size) {
         if (stats.length) lines.push(stats.join(' | '))
 
         const when = [
-            meta.date && `📅 ${new Date(meta.date).toISOString().slice(0, 10)}`,
+            meta.date && `📅 ${new Date(meta.date).toISOString().slice(0, 10)} (${ago(meta.date)})`,
             meta.duration && `⏱️ ${meta.duration}s`
         ].filter(Boolean)
         if (when.length) lines.push(when.join(' | '))
@@ -328,6 +451,7 @@ export function buildCaption(meta, url, size) {
         const cap = String(meta.caption || '').replace(/\n{3,}/g, '\n\n').trim()
         if (cap) lines.push('', `📝 ${cap.length > CAPTION_MAX ? cap.slice(0, CAPTION_MAX) + '…' : cap}`)
     }
+    else lines.push('⚠️ مقدرتش أجيب تفاصيل المنشور (جرّب تجدّد كوكيز إنستغرام)')
     lines.push('', `🔗 ${url}`)
     if (size) lines.push(`📦 ${(size / 1048576).toFixed(2)} MB`)
     lines.push('', `> ${FOOTER}`)
