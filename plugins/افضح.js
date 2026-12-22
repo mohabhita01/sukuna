@@ -1,20 +1,29 @@
-// plugins/viewonce.js — كشف رسائل "عرض لمرة واحدة"
-// الاستخدام: رد على رسالة عرض لمرة واحدة بكلمة  .ع
-// بيسجّل الرسائل من أول ما توصل (قبل ما الهاندلر يلمسها)، فمش بيعتمد على شكل m المعالَج.
+// plugins/viewonce.js — كشف رسائل "عرض لمرة واحدة" والفويسات
+// الاستخدام: رد على رسالة عرض لمرة واحدة بكلمة .ع
 
 import { downloadContentFromMessage } from '@whiskeysockets/baileys'
 
-const VER = 7
-const MAX_CACHE = 300
-const WRAPPERS = ['viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension', 'ephemeralMessage', 'documentWithCaptionMessage', 'editedMessage']
+const VER = 8
+const MAX_CACHE = 500
+const WRAPPERS = [
+    'viewOnceMessage',
+    'viewOnceMessageV2',
+    'viewOnceMessageV2Extension',
+    'viewOnceMessageV3',
+    'viewOnceMessageV4',
+    'ephemeralMessage',
+    'documentWithCaptionMessage',
+    'editedMessage',
+    'associatedChildMessage'
+]
 const MEDIA = { imageMessage: 'image', videoMessage: 'video', audioMessage: 'audio' }
 
 if (!global._voCache) global._voCache = new Map()
-if (global.__voSeenVer !== 7) { global._voSeen = []; global.__voSeenVer = 7 }
+if (!global._voByMedia) global._voByMedia = new Map()
+if (global.__voSeenVer !== VER) { global._voSeen = []; global.__voSeenVer = VER }
 if (!global._voSeen) global._voSeen = []
 global._voCount = global._voCount || 0
 
-// شكل مختصر للرسالة (المفاتيح بس) لأغراض الفحص
 export function shape(o, d = 0) {
     if (!o || typeof o !== 'object') return typeof o === 'boolean' ? o : '·'
     if (d > 3) return '…'
@@ -23,56 +32,116 @@ export function shape(o, d = 0) {
     return out
 }
 
-// يفك الأغلفة ويرجّع { inner, wrapped } — wrapped = true لو فيه غلاف viewOnce
+function mediaKeyId(media) {
+    if (!media || typeof media !== 'object') return null
+    const raw = media.fileSha256 || media.fileEncSha256 || media.mediaKey
+    if (!raw) return null
+    if (typeof raw === 'string') return raw
+    try { return Buffer.from(raw).toString('base64') } catch { return null }
+}
+
+function putCache(map, key, val) {
+    if (!key) return
+    map.delete(key)
+    map.set(key, val)
+    if (map.size > MAX_CACHE) {
+        const first = map.keys().next().value
+        map.delete(first)
+    }
+}
+
 export function unwrap(message) {
     let cur = message, wrapped = false
-    for (let i = 0; i < 6 && cur; i++) {
+    const seen = new Set()
+    for (let i = 0; i < 8 && cur && typeof cur === 'object'; i++) {
+        if (seen.has(cur)) break
+        seen.add(cur)
+
         const k = WRAPPERS.find(x => cur[x]?.message)
-        if (!k) break
-        if (k.startsWith('viewOnce')) wrapped = true
-        cur = cur[k].message
+        if (k) {
+            if (/viewonce/i.test(k)) wrapped = true
+            cur = cur[k].message
+            continue
+        }
+
+        const dynKey = Object.keys(cur).find(
+            x => /viewonce/i.test(x) && cur[x] && typeof cur[x] === 'object' && cur[x].message
+        )
+        if (dynKey) {
+            wrapped = true
+            cur = cur[dynKey].message
+            continue
+        }
+        break
     }
     return { inner: cur, wrapped }
 }
 
-// لو الرسالة عرض مرة واحدة (بغلاف أو بعلامة viewOnce على الميديا نفسها) يرجّع { type, media }
-export function findViewOnce(message) {
+function hasViewOnceFlag(media, rawMessage, wrapped) {
+    if (wrapped) return true
+    if (!media || typeof media !== 'object') return false
+    if (media.viewOnce === true || media.isViewOnce === true) return true
+    if (media.contextInfo?.isViewOnce === true) return true
+    if (rawMessage?.viewOnce === true || rawMessage?.isViewOnce === true) return true
+    return false
+}
+
+export function findViewOnce(message, { allowUnflaggedAudio = false } = {}) {
+    if (!message || typeof message !== 'object') return null
     const { inner, wrapped } = unwrap(message)
-    if (!inner) return null
-    const key = Object.keys(MEDIA).find(k => inner[k])
-    if (!key) return null
-    if (!wrapped && inner[key].viewOnce !== true) return null
-    return { type: MEDIA[key], media: inner[key] }
+    if (!inner || typeof inner !== 'object') return null
+
+    for (const key of Object.keys(MEDIA)) {
+        const media = inner[key]
+        if (!media || typeof media !== 'object') continue
+        if (hasViewOnceFlag(media, message, wrapped)) {
+            return { type: MEDIA[key], media }
+        }
+    }
+
+    // فحص متداخل لأي غلاف فرعي غير معروف
+    for (const val of Object.values(inner)) {
+        if (val && typeof val === 'object' && val.message) {
+            const nested = findViewOnce(val.message, { allowUnflaggedAudio: false })
+            if (nested) return nested
+        }
+    }
+
+    if (allowUnflaggedAudio && inner.audioMessage && typeof inner.audioMessage === 'object') {
+        return { type: 'audio', media: inner.audioMessage }
+    }
+    return null
 }
 
 function store(raw) {
     try {
         const id = raw?.key?.id
         if (id && !raw.message) {
-            // رسالة وصلت من غير محتوى (فشل فك تشفير غالبًا) — بنسجّلها عشان نشوفها
-            global._voSeen.push(`بدون محتوى: stub=${raw.messageStubType ?? '-'} params=${JSON.stringify(raw.messageStubParameters || []).slice(0, 80)} type=${raw.messageStubType === 2 ? 'CIPHERTEXT' : ''}`)
+            global._voSeen.push(`بدون محتوى: stub=${raw.messageStubType ?? '-'} params=${JSON.stringify(raw.messageStubParameters || []).slice(0, 80)}`)
             if (global._voSeen.length > 6) global._voSeen.shift()
             return
         }
         if (!id || !raw.message) return
         global._voCount++
-        // بنشيل مفتاح التشفير من الفحص عشان بياخد مساحة كبيرة ويخفي الباقي
+
         const { senderKeyDistributionMessage, ...rest } = raw.message
         const sh = JSON.stringify(shape(rest))
-        // بنسجّل شكل أي رسالة مش نص عادي (عشان نشوف وصلت إزاي رسالة العرض لمرة واحدة بالظبط)
         const plain = Object.keys(rest).every(k => ['conversation', 'extendedTextMessage', 'messageContextInfo', 'reactionMessage', 'senderKeyDistributionMessage'].includes(k))
         if (!plain) {
             global._voSeen.push(sh.slice(0, 200) + (raw.messageStubType ? ' stub=' + raw.messageStubType : ''))
             if (global._voSeen.length > 6) global._voSeen.shift()
         }
-        if (!findViewOnce(raw.message)) return
-        global._voCache.set(id, raw)
-        if (global._voCache.size > MAX_CACHE) global._voCache.delete(global._voCache.keys().next().value)
-        console.log('[عرض] ✅ اتسجلت رسالة عرض مرة واحدة:', id)
+
+        const found = findViewOnce(raw.message)
+        if (!found) return
+
+        putCache(global._voCache, id, raw)
+        const mKey = mediaKeyId(found.media)
+        if (mKey) putCache(global._voByMedia, mKey, raw)
+        console.log('[عرض] ✅ اتسجلت رسالة عرض مرة واحدة:', id, found.type)
     } catch (e) { console.error('[عرض store]', e.message) }
 }
 
-// بنربط مستمع مباشر على أحداث الرسائل (مرة واحدة لكل اتصال، ولو الملف اتحدّث بنبدّله)
 function attach(conn) {
     if (!conn?.ev || conn.__voAttached === VER) return
     try {
@@ -87,26 +156,60 @@ function attach(conn) {
 
 try { attach(global.conn) } catch {}
 
+function normalizeMediaForDownload(media) {
+    const copy = { ...media }
+    for (const k of ['mediaKey', 'fileSha256', 'fileEncSha256']) {
+        if (typeof copy[k] === 'string') {
+            try { copy[k] = Buffer.from(copy[k], 'base64') } catch {}
+        }
+    }
+    return copy
+}
+
 async function download(media, type) {
-    const stream = await downloadContentFromMessage(media, type)
+    const normalized = normalizeMediaForDownload(media)
+    const stream = await downloadContentFromMessage(normalized, type)
     const chunks = []
     for await (const c of stream) chunks.push(c)
     return Buffer.concat(chunks)
 }
 
+function extractContextInfo(message) {
+    const { inner } = unwrap(message)
+    if (!inner || typeof inner !== 'object') return null
+    if (inner.contextInfo?.quotedMessage) return inner.contextInfo
+    for (const v of Object.values(inner)) {
+        if (v && typeof v === 'object' && v.contextInfo?.quotedMessage) {
+            return v.contextInfo
+        }
+    }
+    return null
+}
+
 const handler = async (m, { conn }) => {
     attach(conn)
     try {
-        const { inner } = unwrap(m.message)
-        const ctx = Object.values(inner || {}).find(v => v && typeof v === 'object' && v.contextInfo)?.contextInfo
-        if (!ctx?.quotedMessage) return m.reply('⚠️ رد على رسالة عرض لمرة واحدة بكتابة .ع')
+        const ctx = extractContextInfo(m.message) || m.quoted?.fakeObj?.message && extractContextInfo(m.quoted.fakeObj.message)
+        const quotedMsg = ctx?.quotedMessage || m.quoted?.message || m.quoted?.msg
+        if (!quotedMsg) return m.reply('⚠️ رد على رسالة عرض لمرة واحدة بكتابة .ع')
 
-        // 1) من اللي سجّلناه    2) من نسخة الرسالة المقتبسة نفسها
-        const cached = global._voCache.get(ctx.stanzaId)
-        const found = (cached && findViewOnce(cached.message)) || findViewOnce(ctx.quotedMessage)
-        if (!found || !found.media?.mediaKey) {
-            return m.reply(`❌ مقدرتش ألاقي الرسالة دي.\nلازم تكون وصلت للبوت وهو شغال (البوت بيفقد اللي سجّله لما يعمل Restart).\n\n🔧 فحص:\n• المسجّل: ${global._voCache.size}\n• المستمع: ${conn.__voAttached === VER ? 'شغال' : 'مش شغال'}\n• رسائل شافها المستمع: ${global._voCount}\n• الرسالة المقتبسة فيها مفتاح ميديا: ${(Object.values(unwrap(ctx.quotedMessage).inner || {})[0] || {}).mediaKey ? 'أيوه' : 'لأ'}\n• شكل الرسالة اللي رديت عليها:\n${JSON.stringify(shape(ctx.quotedMessage)).slice(0, 400)}\n• آخر رسائل مش نص وصلت:\n${global._voSeen.join('\n') || '(ولا واحدة)'}`)
+        const stanzaId = ctx?.stanzaId || m.quoted?.key?.id || m.quoted?.id
+        const cachedById = stanzaId ? global._voCache.get(stanzaId) : null
+
+        const quotedFound = findViewOnce(quotedMsg) || findViewOnce(quotedMsg, { allowUnflaggedAudio: Boolean(m.quoted?.msg?.ptt || quotedMsg?.audioMessage?.ptt) })
+        const quotedMediaKey = mediaKeyId(quotedFound?.media)
+        const cachedByMedia = quotedMediaKey ? global._voByMedia.get(quotedMediaKey) : null
+
+        const cached = cachedById || cachedByMedia
+        const found =
+            (cached && findViewOnce(cached.message, { allowUnflaggedAudio: true })) ||
+            quotedFound
+
+        if (!found || !found.media) {
+            return m.reply(`❌ مقدرتش ألاقي الرسالة دي.\nلازم تكون وصلت للبوت وهو شغال (البوت بيفقد اللي سجّله لما يعمل Restart).\n\n🔧 فحص:\n• المسجّل: ${global._voCache.size}\n• المستمع: ${conn.__voAttached === VER ? 'شغال' : 'مش شغال'}\n• رسائل شافها المستمع: ${global._voCount}\n• شكل الرسالة اللي رديت عليها:\n${JSON.stringify(shape(quotedMsg)).slice(0, 400)}\n• آخر رسائل مش نص وصلت:\n${global._voSeen.join('\n') || '(ولا واحدة)'}`)
         }
+
+        if (stanzaId && cached) putCache(global._voCache, stanzaId, cached)
 
         await conn.sendMessage(m.chat, { react: { text: '👁️', key: m.key } }).catch(() => {})
         const buffer = await download(found.media, found.type)
@@ -114,14 +217,16 @@ const handler = async (m, { conn }) => {
 
         if (found.type === 'image') return conn.sendMessage(m.chat, { image: buffer, caption }, { quoted: m })
         if (found.type === 'video') return conn.sendMessage(m.chat, { video: buffer, caption }, { quoted: m })
-        return conn.sendMessage(m.chat, { audio: buffer, mimetype: 'audio/mp4', ptt: !!found.media.ptt }, { quoted: m })
+
+        const isPtt = Boolean(found.media.ptt)
+        const mime = found.media.mimetype || (isPtt ? 'audio/ogg; codecs=opus' : 'audio/mp4')
+        return conn.sendMessage(m.chat, { audio: buffer, mimetype: mime, ptt: isPtt }, { quoted: m })
     } catch (err) {
         console.error('[عرض]', err.message)
         m.reply('⚠️ فشل التحميل — ' + err.message)
     }
 }
 
-// احتياطي: لو المستمع اتأخر، أول رسالة بتعدّي على الهاندلر بتربطه
 handler.all = async function () { attach(this) }
 
 handler.help = ['فضح', 'عرض']
