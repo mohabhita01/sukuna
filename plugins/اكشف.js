@@ -71,42 +71,70 @@ if (proto && !proto.Message.__audioPatched) {
   proto.Message.__audioPatched = true
 }
 
+// أرقام الحقول في أعلى مستوى (للتشخيص بس)
+function topFields(buf) {
+  const out = []
+  let i = 0
+  while (i < buf.length) {
+    let tag; [tag, i] = rv(buf, i); if (i < 0) break
+    const f = Math.floor(tag / 8), w = tag % 8
+    out.push(f)
+    if (w === 0) { [, i] = rv(buf, i); if (i < 0) break }
+    else if (w === 2) { let l; [l, i] = rv(buf, i); if (i < 0) break; i += l }
+    else if (w === 1) i += 8
+    else if (w === 5) i += 4
+    else break
+  }
+  return out
+}
+
 // الـ hook اللي بيمسك البايتات الخام قبل ما المكتبة تمسح الحقل 134
+// بيتعامل مع الشكلين: ستيكر الصوت جوه الحقل 134، أو ستيكر عادي جواه الصوت (حقل 26)
 // الربط برسالتها بيتم بـ: (1) نفس الـ object، (2) messageSecret بتاع الرسالة، (3) التوقيت كاحتياطي أخير
-if (proto && !proto.Message.__soundCapture) {
+if (proto && !proto.Message.__soundCaptureV3) {
   const _dec = proto.Message.decode
   proto.Message.decode = function (buf, ...args) {
     const out = _dec.call(this, buf, ...args)
     try {
       if (buf instanceof Uint8Array) {   // الاستدعاء الخارجي بس (الفك الداخلي بيستخدم Reader)
         const b = Buffer.from(buf.buffer, buf.byteOffset, buf.length)
-        if (b.includes(Buffer.from('image/webp')) && b.includes(Buffer.from('audio/'))) {
+        if (b.includes(Buffer.from('image/webp'))) {
           const payload = findTopField(b, 134)
-          if (payload?.length) {
+          let stk = null
+          if (payload) { const mb = findTopField(payload, 1); stk = mb && findTopField(mb, 26) }
+          else stk = findTopField(b, 26)
+          const hasAudio = !!(stk && findTopField(stk, 26))
+          if (hasAudio) {
             const ctx = findTopField(b, 35)
             const sec = ctx && findTopField(ctx, 3)
-            const entry = { t: Date.now(), raw: Buffer.from(payload), key: sec ? Buffer.from(sec).toString('hex') : null }
+            const entry = {
+              t: Date.now(),
+              raw: payload ? Buffer.from(payload) : null,
+              stk: Buffer.from(stk),
+              key: sec ? Buffer.from(sec).toString('hex') : null
+            }
             global._rawSound.push(entry)
             if (global._rawSound.length > 50) global._rawSound.shift()
             try { Object.defineProperty(out, '__rawSound', { value: entry, enumerable: false, configurable: true }) } catch {}
-            console.log(`[اكشف:صوت] وصل ستيكر بصوت (${payload.length}B)${entry.key ? ' بمفتاح' : ''}`)
+            console.log(`[اكشف:صوت] وصل ستيكر بصوت (${payload ? 'حقل 134' : 'ستيكر عادي فيه صوت'}) ${stk.length}B${entry.key ? ' بمفتاح' : ''}`)
+          } else if (global.__kDebug !== false) {
+            console.log(`[اكشف:dbg] ستيكر عادي وصل | حقول أعلى مستوى: ${topFields(b).join(',')}`)
           }
         }
       }
     } catch {}
     return out
   }
-  proto.Message.__soundCapture = true
+  proto.Message.__soundCaptureV3 = true
 }
 
 // تنزيل ستيكر الصوت والصوت بتاعه فورًا (قبل ما صاحبه يمسحه — واتساب بيشيل الميديا من سيرفراته بعد المسح،
 // وده سبب إن الستيكر كان بيرجع من غير صوت)
 const streamToBuf = async stream => { const c = []; for await (const x of stream) c.push(x); return Buffer.concat(c) }
 
-async function grabSoundSticker(raw) {
+async function grabSoundSticker(entry) {
   try {
-    const msgBytes = findTopField(raw, 1)
-    const stk = msgBytes && findTopField(msgBytes, 26)
+    const stk = entry?.stk
     const aud = stk && findTopField(stk, 26)
     if (!aud) return null
     const sm = proto.Message.StickerMessage.decode(stk)
@@ -147,13 +175,14 @@ async function sendSoundSticker(conn, chatId, msg, quoted) {
     const am = { ...audioMedia.audioMessage, seconds: audioMedia.audioMessage.seconds || 10 }
     return conn.relayMessage(chatId, buildAudioStickerPayload(sm, am), { quoted })
   }
+  if (!msg.raw) throw new Error('الميديا مش محفوظة')
   console.log('[اكشف:صوت] مفيش ميديا محفوظة، هبعت البايتات الخام')
   return conn.relayMessage(chatId, { __rawAudioSticker: msg.raw }, { quoted })
 }
 
-function findRawSound(m) {
+function findRawSound(m, isShell) {
   const now = Date.now()
-  global._rawSound = global._rawSound.filter(x => now - x.t < RAW_TTL)
+  global._rawSound = global._rawSound.filter(x => x.stk && now - x.t < RAW_TTL)   // (x.stk: يتجاهل أي مدخلات من نسخ قديمة)
   let entry = m.message?.__rawSound || m.msg?.__rawSound || null
   let how = 'object'
   if (!entry) {
@@ -164,15 +193,15 @@ function findRawSound(m) {
     } catch {}
     if (key) entry = global._rawSound.find(x => x.key === key) || null
     how = 'secret'
-    if (!entry) { entry = global._rawSound[0] || null; how = 'timing' }
+    if (!entry && isShell) { entry = global._rawSound[0] || null; how = 'timing' }
   }
   if (!entry) {
-    console.log('[اكشف:صوت] رسالة فاضية من غير ستيكر صوت مرتبط')
+    if (isShell) console.log('[اكشف:صوت] رسالة فاضية من غير ستيكر صوت مرتبط')
     return null
   }
   global._rawSound = global._rawSound.filter(x => x !== entry)
   console.log(`[اكشف:صوت] اتربط ستيكر الصوت برسالته (${how})`)
-  return entry.raw
+  return entry
 }
 
 // رقم بدون @ ولا :device، عشان نقارن بثبات
@@ -518,12 +547,12 @@ handler.before = async function (m, { conn } = {}) {
     let type = classify(actualType, mtype)
     const inner = actualMsg?.[actualType] || {}
 
-    // 🔊 ستيكر بصوت: المكتبة بتشوفه رسالة فاضية، فنربطه بالبايتات الخام اللي مسكناها قبل الفك
+    // 🔊 ستيكر بصوت: المكتبة بتشوفه رسالة فاضية (أو ستيكر عادي من غير صوت)، فنربطه بالبايتات الخام اللي مسكناها قبل الفك
     let rawSound = null
     let ss = null
-    if (!m.fromMe && !innerKey(actualMsg)) {
-      rawSound = findRawSound(m)
-      if (rawSound) { type = 'soundsticker'; ss = await grabSoundSticker(rawSound) }
+    if (!m.fromMe) {
+      const entry = findRawSound(m, !innerKey(actualMsg))
+      if (entry) { rawSound = entry; type = 'soundsticker'; ss = await grabSoundSticker(entry) }
     }
 
     // رسايل فاضية (ريأكشن وغيره) مالهاش لازم
@@ -552,7 +581,7 @@ handler.before = async function (m, { conn } = {}) {
       text:    String(text).slice(0, 500),
       caption: String(caption).slice(0, 300),
       type,
-      raw:     rawSound || undefined,
+      raw:     rawSound?.raw || undefined,
       ss:      ss || undefined,
       label:   type === 'other' ? labelOf(actualType) : undefined,
       media,
