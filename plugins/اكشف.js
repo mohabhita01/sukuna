@@ -4,15 +4,17 @@
  * .اكشف                 → آخر الرسايل المحذوفة في الشات (كل رسالة باسم صاحبها)
  * .اكشف @شخص            → المحذوف بتاع الشخص المنشن بس (ينفع أكتر من واحد)
  * .اكشف (رد على رسالته)  → المحذوف بتاع اللي رديت عليه بس
- * بيدعم: نص، صور، فيديو، ستيكرات، رسايل صوتية، (والباقي بيظهر كتسمية)
+ * بيدعم: نص، صور، فيديو، ستيكرات، ستيكرات بصوت 🔊، رسايل صوتية، (والباقي بيظهر كتسمية)
  */
 
 import * as _baileys from '@whiskeysockets/baileys'
 
 const B = _baileys.downloadMediaMessage ? _baileys : (_baileys.default || _baileys)
+const proto = B.proto
 
 if (!global._deletedMsgs) global._deletedMsgs = {}
 if (!global._msgCache)    global._msgCache    = {}
+if (!global._rawSound)    global._rawSound    = []   // ستيكرات الصوت الواصلة (البايتات الخام) مستنية تتربط برسالتها
 
 const MAX = 100                      // أقصى محذوفات محفوظة لكل شات
 const LIMIT = 40                     // كام رسالة تتعرض في الأمر
@@ -20,6 +22,78 @@ const CACHE_MAX = 2000               // أقصى رسايل في الكاش (ا�
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024    // مش بنخزّن ميديا واحدة أكبر من كده
 const MEDIA_BUDGET = 200 * 1024 * 1024      // إجمالي الميديا في الذاكرة، والأقدم بيتشال لما نعدّي الحد
 const CHUNK_CHARS = 3500             // أقصى طول للرسالة النصية الواحدة
+const RAW_TTL = 15_000               // الستيكر الخام لازم يتربط برسالته في خلال 15 ثانية
+
+/* ═══════════════ ستيكر الصوت (audioSticker) ═══════════════
+ * واتساب بيبعت ستيكر الصوت في حقل رقم 134 المكتبة مش بتعرفه، فبتمسحه وقت فك الرسالة
+ * (والبوت بيشوف رسالة فاضية). عشان كده بنمسك البايتات الخام قبل الفك، ونحتفظ بالحقل 134،
+ * ولما الرسالة تتمسح بنبعته تاني بنفس الطريقة اللي بيبعت بيها أمر ستيكر_صوت.
+ */
+function rv(b, i) {
+  let r = 0, s = 0
+  while (i < b.length) {
+    const c = b[i++]
+    r += (c & 0x7f) * 2 ** s; s += 7
+    if (c < 0x80) return [r, i]
+    if (s > 63) break
+  }
+  return [0, -1]
+}
+
+// بيرجّع محتوى حقل معيّن من أعلى مستوى في الرسالة (أو null)
+function findTopField(buf, want) {
+  let i = 0
+  while (i < buf.length) {
+    let tag; [tag, i] = rv(buf, i); if (i < 0) return null
+    const f = Math.floor(tag / 8), w = tag % 8
+    if (w === 0) { [, i] = rv(buf, i); if (i < 0) return null }
+    else if (w === 2) {
+      let l; [l, i] = rv(buf, i); if (i < 0 || i + l > buf.length) return null
+      if (f === want) return buf.subarray(i, i + l)
+      i += l
+    }
+    else if (w === 1) i += 8
+    else if (w === 5) i += 4
+    else return null
+  }
+  return null
+}
+
+// نفس الباتش بتاع ستيكر_صوت / ملصق (محمي بعلامة عشان ما يتكررش)
+if (proto && !proto.Message.__audioPatched) {
+  const _enc = proto.Message.encode
+  proto.Message.encode = function (msg, w) {
+    const writer = _enc.call(this, msg, w)
+    if (msg && msg.__rawAudioSticker) writer.uint32((134 << 3) | 2).bytes(msg.__rawAudioSticker)
+    return writer
+  }
+  proto.Message.__audioPatched = true
+}
+
+// الـ hook اللي بيمسك البايتات الخام قبل ما المكتبة تمسح الحقل 134
+if (proto && !proto.Message.__soundCapture) {
+  const _dec = proto.Message.decode
+  proto.Message.decode = function (buf, ...args) {
+    try {
+      const b = Buffer.from(buf)
+      if (b.includes(Buffer.from('image/webp')) && b.includes(Buffer.from('audio/'))) {
+        const payload = findTopField(b, 134)
+        if (payload?.length) {
+          global._rawSound.push({ t: Date.now(), raw: Buffer.from(payload) })
+          if (global._rawSound.length > 50) global._rawSound.shift()
+        }
+      }
+    } catch {}
+    return _dec.call(this, buf, ...args)
+  }
+  proto.Message.__soundCapture = true
+}
+
+function takeRawSound() {
+  const now = Date.now()
+  global._rawSound = global._rawSound.filter(x => now - x.t < RAW_TTL)
+  return global._rawSound.shift()?.raw || null
+}
 
 // رقم بدون @ ولا :device، عشان نقارن بثبات
 function num(jid) {
@@ -106,7 +180,7 @@ function matchesAny(msg, people) {
 }
 
 const fmtTime = t => new Date(t).toLocaleString('ar-EG', { timeStyle: 'short', dateStyle: 'short', timeZone: 'Africa/Cairo' })
-const TYPE_LABEL = { image: '🖼️ صورة', video: '🎬 فيديو', audio: '🎤 رسالة صوتية', sticker: '🎭 ستيكر' }
+const TYPE_LABEL = { image: '🖼️ صورة', video: '🎬 فيديو', audio: '🎤 رسالة صوتية', sticker: '🎭 ستيكر', soundsticker: '🔊 ستيكر بصوت' }
 
 const handler = async (m, { conn, isROwner }) => {
   if (!isROwner) return m.reply('❌ هذا الأمر للمالك فقط')
@@ -180,6 +254,22 @@ const handler = async (m, { conn, isROwner }) => {
       if (!content) continue
       buf.push(`*${n}.* ${showWho ? `👤 ${who}\n` : ''}🕐 ${time}\n📝 ${content}`)
       if (msg.sender) bufMentions.add(msg.sender)
+      continue
+    }
+
+    // 🔊 ستيكر بصوت: نبعته تاني بنفس طريقة أمر ستيكر_صوت (نفس الميديا والصوت)
+    if (msg.type === 'soundsticker') {
+      await flush()
+      if (title) { await sendText(title, titleMentions); title = '' }
+      const header = `*${n}.* 🔊 ستيكر بصوت محذوف\n${showWho ? `👤 ${who}\n` : ''}🕐 ${time}`
+      try {
+        await sendText(header, mentionList)
+        await conn.relayMessage(chatId, { __rawAudioSticker: msg.raw }, { quoted: m })
+        await new Promise(r => setTimeout(r, 700))
+      } catch (e) {
+        console.error('[اكشف send soundsticker]', e.message)
+        await sendText(`${header}\n⚠️ حصل خطأ وأنا ببعته (${String(e.message).slice(0, 80)})`, mentionList).catch(() => {})
+      }
       continue
     }
 
@@ -344,10 +434,17 @@ handler.before = async function (m, { conn } = {}) {
     }
 
     const actualType = innerKey(actualMsg) || mtype
-    const type = classify(actualType, mtype)
+    let type = classify(actualType, mtype)
     const inner = actualMsg?.[actualType] || {}
 
-    // رسايل فاضية (ريأكشن وغيره) مالهاش لازمة
+    // 🔊 ستيكر بصوت: المكتبة بتشوفه رسالة فاضية، فنربطه بالبايتات الخام اللي مسكناها قبل الفك
+    let rawSound = null
+    if (!m.fromMe && !innerKey(actualMsg)) {
+      rawSound = takeRawSound()
+      if (rawSound) type = 'soundsticker'
+    }
+
+    // رسايل فاضية (ريأكشن وغيره) مالهاش لازم
     if (type === 'text' && !String(text).trim()) return false
 
     let media = null
@@ -373,6 +470,7 @@ handler.before = async function (m, { conn } = {}) {
       text:    String(text).slice(0, 500),
       caption: String(caption).slice(0, 300),
       type,
+      raw:     rawSound || undefined,
       label:   type === 'other' ? labelOf(actualType) : undefined,
       media,
       mime:    inner.mimetype,
