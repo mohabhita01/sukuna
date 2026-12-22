@@ -72,24 +72,32 @@ if (proto && !proto.Message.__audioPatched) {
 }
 
 // الـ hook اللي بيمسك البايتات الخام قبل ما المكتبة تمسح الحقل 134
+// الربط برسالتها بيتم بـ: (1) نفس الـ object، (2) messageSecret بتاع الرسالة، (3) التوقيت كاحتياطي أخير
 if (proto && !proto.Message.__soundCapture) {
   const _dec = proto.Message.decode
   proto.Message.decode = function (buf, ...args) {
+    const out = _dec.call(this, buf, ...args)
     try {
-      const b = Buffer.from(buf)
-      if (b.includes(Buffer.from('image/webp')) && b.includes(Buffer.from('audio/'))) {
-        const payload = findTopField(b, 134)
-        if (payload?.length) {
-          global._rawSound.push({ t: Date.now(), raw: Buffer.from(payload) })
-          if (global._rawSound.length > 50) global._rawSound.shift()
+      if (buf instanceof Uint8Array) {   // الاستدعاء الخارجي بس (الفك الداخلي بيستخدم Reader)
+        const b = Buffer.from(buf.buffer, buf.byteOffset, buf.length)
+        if (b.includes(Buffer.from('image/webp')) && b.includes(Buffer.from('audio/'))) {
+          const payload = findTopField(b, 134)
+          if (payload?.length) {
+            const ctx = findTopField(b, 35)
+            const sec = ctx && findTopField(ctx, 3)
+            const entry = { t: Date.now(), raw: Buffer.from(payload), key: sec ? Buffer.from(sec).toString('hex') : null }
+            global._rawSound.push(entry)
+            if (global._rawSound.length > 50) global._rawSound.shift()
+            try { Object.defineProperty(out, '__rawSound', { value: entry, enumerable: false, configurable: true }) } catch {}
+            console.log(`[اكشف:صوت] وصل ستيكر بصوت (${payload.length}B)${entry.key ? ' بمفتاح' : ''}`)
+          }
         }
       }
     } catch {}
-    return _dec.call(this, buf, ...args)
+    return out
   }
   proto.Message.__soundCapture = true
 }
-
 
 // تنزيل ستيكر الصوت والصوت بتاعه فورًا (قبل ما صاحبه يمسحه — واتساب بيشيل الميديا من سيرفراته بعد المسح،
 // وده سبب إن الستيكر كان بيرجع من غير صوت)
@@ -143,10 +151,28 @@ async function sendSoundSticker(conn, chatId, msg, quoted) {
   return conn.relayMessage(chatId, { __rawAudioSticker: msg.raw }, { quoted })
 }
 
-function takeRawSound() {
+function findRawSound(m) {
   const now = Date.now()
   global._rawSound = global._rawSound.filter(x => now - x.t < RAW_TTL)
-  return global._rawSound.shift()?.raw || null
+  let entry = m.message?.__rawSound || m.msg?.__rawSound || null
+  let how = 'object'
+  if (!entry) {
+    let key = null
+    try {
+      const sec = m.message?.messageContextInfo?.messageSecret || m.msg?.messageSecret
+      if (sec && typeof sec !== 'string') key = Buffer.from(sec).toString('hex')
+    } catch {}
+    if (key) entry = global._rawSound.find(x => x.key === key) || null
+    how = 'secret'
+    if (!entry) { entry = global._rawSound[0] || null; how = 'timing' }
+  }
+  if (!entry) {
+    console.log('[اكشف:صوت] رسالة فاضية من غير ستيكر صوت مرتبط')
+    return null
+  }
+  global._rawSound = global._rawSound.filter(x => x !== entry)
+  console.log(`[اكشف:صوت] اتربط ستيكر الصوت برسالته (${how})`)
+  return entry.raw
 }
 
 // رقم بدون @ ولا :device، عشان نقارن بثبات
@@ -496,7 +522,7 @@ handler.before = async function (m, { conn } = {}) {
     let rawSound = null
     let ss = null
     if (!m.fromMe && !innerKey(actualMsg)) {
-      rawSound = takeRawSound()
+      rawSound = findRawSound(m)
       if (rawSound) { type = 'soundsticker'; ss = await grabSoundSticker(rawSound) }
     }
 
