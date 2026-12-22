@@ -345,34 +345,18 @@ async function download(url) {
     return { buffer, kind }
 }
 
-async function handleDownload(m, conn, url) {
-    const react = async (emoji) => { try { await conn.sendMessage(m.chat, { react: { text: emoji, key: m.key } }) } catch {} }
-    await react('⏳')
+const hostOf = u => { try { return new URL(u).hostname } catch { return '?' } }
 
-    const metaP = getMeta(url) // بالتوازي مع التحميل
+// بيشيل الروابط اللي مش ميديا (صفحات إنستغرام نفسها) ويقدّم روابط الـ CDN
+function cleanLinks(links) {
+    const out = [...new Set((links || []).filter(u => /^https?:\/\//i.test(u)))]
+        .filter(u => !/^(www\.)?instagram\.com$/i.test(hostOf(u)) || /\.(mp4|jpe?g|png|webp)(\?|$)/i.test(u))
+    const cdn = u => /cdninstagram\.com|fbcdn\.net/i.test(hostOf(u)) ? 0 : 1
+    return out.sort((x, y) => cdn(x) - cdn(y))
+}
 
-    let links = []
-    const errors = []
-    for (const p of PROVIDERS) {
-        try {
-            links = await p.run(url)
-            console.log(`[Instagram] ✅ ${p.name} (${links.length})`)
-            break
-        } catch (e) {
-            const msg = `${p.name}: ${shortErr(e)}`
-            errors.push(msg)
-            console.error(`[Instagram] ❌ ${msg}`)
-        }
-    }
-
-    if (!links.length) {
-        await react('❌')
-        return send(conn, m.chat,
-            `❌ فشل تحميل الرابط\nتأكد إن المنشور مش private\n\n🔧 *تفاصيل (للمطور):*\n${errors.map(e => `• ${e}`).join('\n')}`, m)
-    }
-
-    links = links.slice(0, MAX_ITEMS)
-    const meta = await metaP
+// بيبعت الملفات، وبيرجّع كام ملف اتبعت + أسباب الفشل (مع اسم الدومين)
+async function sendLinks(m, conn, links, meta, url) {
     let sent = 0
     const failed = []
     for (let i = 0; i < links.length; i++) {
@@ -391,23 +375,62 @@ async function handleDownload(m, conn, url) {
             sent++
         } catch (e) {
             const why = shortErr(e)
-            console.error(`[Instagram] ملف ${i + 1}: ${why} | ${String(links[i]).slice(0, 120)}`)
-            // خطة بديلة: خلّي واتساب يسحب الملف من الرابط بنفسه
-            try {
-                const k = kindFromUrl(links[i]) || 'video'
-                const caption = mkCaption(0)
-                await conn.sendMessage(m.chat, k === 'video' ? { video: { url: links[i] }, mimetype: 'video/mp4', caption } : { image: { url: links[i] }, caption }, { quoted: m })
-                sent++
-                console.log(`[Instagram] ✅ ملف ${i + 1} اتبعت بالرابط المباشر`)
-            } catch (e2) {
-                failed.push(`ملف ${i + 1}: ${why} ← بالرابط: ${shortErr(e2)}`)
+            console.error(`[Instagram] ملف ${i + 1} (${hostOf(links[i])}): ${why} | ${String(links[i]).slice(0, 120)}`)
+            // خطة بديلة: خلّي واتساب يسحب الملف من الرابط بنفسه (بس لو الدومين أصلاً بيتحل)
+            if (!/ENOTFOUND|EAI_AGAIN/.test(String(e.code || e.message))) {
+                try {
+                    const k = kindFromUrl(links[i]) || 'video'
+                    const caption = mkCaption(0)
+                    await conn.sendMessage(m.chat, k === 'video' ? { video: { url: links[i] }, mimetype: 'video/mp4', caption } : { image: { url: links[i] }, caption }, { quoted: m })
+                    sent++
+                    console.log(`[Instagram] ✅ ملف ${i + 1} اتبعت بالرابط المباشر`)
+                    continue
+                } catch (e2) {
+                    failed.push(`${hostOf(links[i])}: ${why} ← بالرابط: ${shortErr(e2)}`)
+                    continue
+                }
             }
+            failed.push(`${hostOf(links[i])}: ${why} (الدومين مش موجود)`)
         }
+    }
+    return { sent, failed }
+}
+
+async function handleDownload(m, conn, url) {
+    const react = async (emoji) => { try { await conn.sendMessage(m.chat, { react: { text: emoji, key: m.key } }) } catch {} }
+    await react('⏳')
+
+    const metaP = getMeta(url) // بالتوازي مع التحميل
+    const errors = []
+    let meta, sent = 0
+
+    // لو مزود رجّع روابط بايظة، بنكمّل على المزود اللي بعده
+    for (const p of PROVIDERS) {
+        let links
+        try {
+            links = await p.run(url)
+        } catch (e) {
+            errors.push(`${p.name}: ${shortErr(e)}`)
+            console.error(`[Instagram] ❌ ${p.name}: ${shortErr(e)}`)
+            continue
+        }
+        links = cleanLinks(links).slice(0, MAX_ITEMS)
+        if (!links.length) {
+            errors.push(`${p.name}: الروابط مش ميديا`)
+            continue
+        }
+        console.log(`[Instagram] ${p.name}: ${links.length} رابط (${[...new Set(links.map(hostOf))].join(', ')})`)
+
+        if (meta === undefined) meta = await metaP
+        const r = await sendLinks(m, conn, links, meta, url)
+        if (r.sent) { sent = r.sent; console.log(`[Instagram] ✅ ${p.name} (${r.sent})`); break }
+        errors.push(`${p.name}: ${r.failed.slice(0, 2).join(' | ') || 'فشل الإرسال'}`)
     }
 
     if (!sent) {
         await react('❌')
-        return send(conn, m.chat, `❌ لقيت الروابط بس تعذّر تحميل الملفات\n\n🔧 *تفاصيل (للمطور):*\n${failed.slice(0, 4).map(e => `• ${e}`).join('\n')}`, m)
+        return send(conn, m.chat,
+            `❌ فشل تحميل الرابط\nتأكد إن المنشور مش private\n\n🔧 *تفاصيل (للمطور):*\n${errors.slice(0, 6).map(e => `• ${e}`).join('\n')}`, m)
     }
     await react('✅')
 }
