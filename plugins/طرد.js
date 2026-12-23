@@ -1,5 +1,5 @@
 let handler = async (m, { conn, participants, usedPrefix, command }) => {
-  let developerNumber = '201036547166@s.whatsapp.net'; // استبدل بالرقم الخاص بالمطور بصيغة JID
+  let developerNumber = '201036547166'; // رقم المطور (أرقام فقط بدون @s.whatsapp.net)
 
   let kickte = `*مــنشـن الـشـخص !*`;
 
@@ -8,12 +8,15 @@ let handler = async (m, { conn, participants, usedPrefix, command }) => {
 
   let user = m.mentionedJid[0] ? m.mentionedJid[0] : m.quoted.sender;
 
+  // تطبيع الرقم (نشيل أي حروف مش أرقام) عشان نقارن بغض النظر عن صيغة الـ JID
+  let userDigits = String(user || '').replace(/[^0-9]/g, '');
+
   // التحقق إذا كان المستخدم هو المطور
-  if (user === developerNumber) {
+  if (userDigits === developerNumber) {
     return m.reply(
-      `*عايزني أطرد مطوري ليه؟ أنا أحول زيك ولا إيه؟!*`,
+      `*عايزني أطرد مطوري يبنلعرص؟!*`,
       m.chat,
-      { mentions: [developerNumber] }
+      { mentions: [user] }
     );
   }
 
