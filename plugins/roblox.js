@@ -1,7 +1,7 @@
 /**
  * plugins/roblox.js
  * .roblox <اسم الحساب>
- * يجيب صورة السكن + الأصدقاء + حالة الأونلاين + المتابعين + اللي بيتابعهم
+ * يجيب صورة السكن + الأصدقاء + حالة الأونلاين + آخر تسجيل دخول + المتابعين + اللي بيتابعهم
  */
 
 import axios from 'axios';
@@ -13,6 +13,19 @@ function formatNum(n) {
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M';
   if (n >= 1_000) return (n / 1_000).toFixed(1) + 'K';
   return String(n);
+}
+
+function formatDate(iso) {
+  if (!iso) return null;
+  try {
+    return new Date(iso).toLocaleString('ar-EG', {
+      year: 'numeric', month: 'long', day: 'numeric',
+      hour: '2-digit', minute: '2-digit',
+      timeZone: 'Africa/Cairo'
+    });
+  } catch {
+    return null;
+  }
 }
 
 // اسم الحساب → الآي دي
@@ -45,6 +58,7 @@ async function getCounts(userId) {
 }
 
 // نوع الحالة: 0 أوفلاين | 1 أونلاين (ع الموقع) | 2 بيلعب | 3 ستوديو
+// lastOnline بيرجع حتى لو الحساب أوفلاين دلوقتي (آخر تسجيل دخول)
 async function getPresence(userId) {
   try {
     const res = await axios.post(
@@ -56,10 +70,12 @@ async function getPresence(userId) {
     const types = { 0: '⚫ أوفلاين', 1: '🟢 أونلاين', 2: '🎮 بيلعب الآن', 3: '🛠️ في الستوديو' };
     return {
       label: types[p?.userPresenceType] || '⚫ أوفلاين',
-      game: p?.lastLocation || null
+      game: p?.lastLocation || null,
+      lastOnline: p?.lastOnline || null,
+      isOnline: p?.userPresenceType > 0
     };
   } catch {
-    return { label: '⚫ غير معروف', game: null };
+    return { label: '⚫ غير معروف', game: null, lastOnline: null, isOnline: false };
   }
 }
 
@@ -96,11 +112,15 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
       getCreated(user.id)
     ]);
 
+    const lastLoginText = formatDate(presence.lastOnline);
+
     const caption =
       `🎮 *${user.displayName}* (@${user.name})\n` +
       `🆔 ${user.id}\n\n` +
-      `${presence.label}${presence.game ? `\n📍 ${presence.game}` : ''}\n\n` +
-      `👫 الأصدقاء: ${formatNum(counts.friends)}\n` +
+      `${presence.label}${presence.game ? `\n📍 ${presence.game}` : ''}\n` +
+      // لو الحساب أونلاين دلوقتي، آخر تسجيل دخول هو دلوقتي؛ وإلا بنعرض التاريخ المرجوع فعلاً
+      (lastLoginText ? `🕑 آخر تسجيل دخول: ${presence.isOnline ? 'الآن' : lastLoginText}\n` : '') +
+      `\n👫 الأصدقاء: ${formatNum(counts.friends)}\n` +
       `👥 المتابعين: ${formatNum(counts.followers)}\n` +
       `➡️ بيتابع: ${formatNum(counts.followings)}\n` +
       (created ? `📅 الحساب اتعمل: ${created}\n` : '') +
