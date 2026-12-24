@@ -15,17 +15,29 @@ function formatNum(n) {
   return String(n);
 }
 
-function formatDate(iso) {
-  if (!iso) return null;
-  try {
-    return new Date(iso).toLocaleString('ar-EG', {
-      year: 'numeric', month: 'long', day: 'numeric',
-      hour: '2-digit', minute: '2-digit',
-      timeZone: 'Africa/Cairo'
-    });
-  } catch {
-    return null;
-  }
+function formatLastOnline(isoStr) {
+  if (!isoStr) return null;
+  const date = new Date(isoStr);
+  if (Number.isNaN(date.getTime())) return null;
+
+  const diffSec = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000));
+  let relative = '';
+  if (diffSec < 60) relative = 'الآن';
+  else if (diffSec < 3600) relative = `منذ ${Math.floor(diffSec / 60)} دقيقة`;
+  else if (diffSec < 86400) relative = `منذ ${Math.floor(diffSec / 3600)} ساعة`;
+  else if (diffSec < 2592000) relative = `منذ ${Math.floor(diffSec / 86400)} يوم`;
+  else if (diffSec < 31536000) relative = `منذ ${Math.floor(diffSec / 2592000)} شهر`;
+  else relative = `منذ ${Math.floor(diffSec / 31536000)} سنة`;
+
+  const formattedDate = date.toLocaleString('ar-EG', {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit'
+  });
+
+  return `${relative} (${formattedDate})`;
 }
 
 // اسم الحساب → الآي دي
@@ -58,7 +70,6 @@ async function getCounts(userId) {
 }
 
 // نوع الحالة: 0 أوفلاين | 1 أونلاين (ع الموقع) | 2 بيلعب | 3 ستوديو
-// lastOnline بيرجع حتى لو الحساب أوفلاين دلوقتي (آخر تسجيل دخول)
 async function getPresence(userId) {
   try {
     const res = await axios.post(
@@ -67,15 +78,16 @@ async function getPresence(userId) {
       { headers: { 'Content-Type': 'application/json', ...UA }, timeout: 15000 }
     );
     const p = res?.data?.userPresences?.[0];
+    const type = p?.userPresenceType ?? 0;
     const types = { 0: '⚫ أوفلاين', 1: '🟢 أونلاين', 2: '🎮 بيلعب الآن', 3: '🛠️ في الستوديو' };
     return {
-      label: types[p?.userPresenceType] || '⚫ أوفلاين',
+      type,
+      label: types[type] || '⚫ أوفلاين',
       game: p?.lastLocation || null,
-      lastOnline: p?.lastOnline || null,
-      isOnline: p?.userPresenceType > 0
+      lastOnline: type > 0 ? 'متصل الآن' : (formatLastOnline(p?.lastOnline) || 'مخفي / غير متاح')
     };
   } catch {
-    return { label: '⚫ غير معروف', game: null, lastOnline: null, isOnline: false };
+    return { type: 0, label: '⚫ غير معروف', game: null, lastOnline: 'غير متاح' };
   }
 }
 
@@ -112,15 +124,12 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
       getCreated(user.id)
     ]);
 
-    const lastLoginText = formatDate(presence.lastOnline);
-
     const caption =
       `🎮 *${user.displayName}* (@${user.name})\n` +
       `🆔 ${user.id}\n\n` +
       `${presence.label}${presence.game ? `\n📍 ${presence.game}` : ''}\n` +
-      // لو الحساب أونلاين دلوقتي، آخر تسجيل دخول هو دلوقتي؛ وإلا بنعرض التاريخ المرجوع فعلاً
-      (lastLoginText ? `🕑 آخر تسجيل دخول: ${presence.isOnline ? 'الآن' : lastLoginText}\n` : '') +
-      `\n👫 الأصدقاء: ${formatNum(counts.friends)}\n` +
+      `🕒 آخر ظهور: ${presence.lastOnline}\n\n` +
+      `👫 الأصدقاء: ${formatNum(counts.friends)}\n` +
       `👥 المتابعين: ${formatNum(counts.followers)}\n` +
       `➡️ بيتابع: ${formatNum(counts.followings)}\n` +
       (created ? `📅 الحساب اتعمل: ${created}\n` : '') +
