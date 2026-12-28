@@ -80,23 +80,37 @@ function isOwner(m) {
 }
 
 // ───────── before: احفظ أي رسالة "مرة واحدة" أول ما توصل ─────────
+let seen = 0
 export async function before(m) {
   try {
-    const raw = m.message
-    if (!raw) return false
-    const { msg, vo } = unwrap(raw)
-    const med = mediaOf(msg)
-    if (!med || !(vo || med.node.viewOnce)) return false
-    const id = m.key?.id
-    if (!id || cache.has(id)) return false
-    if (Number(med.node.fileLength || 0) > MAX_ITEM) return false
-    download(med.node, med.type)
-      .then(buffer => {
-        put(id, { type: med.type, node: med.node, buffer, t: Date.now() })
-        console.log('[شوف] اتحفظت:', id, med.type, Math.round(buffer.length / 1024) + 'KB')
-      })
-      .catch(e => console.log('[شوف] فشل الحفظ:', id, e?.message))
-  } catch {}
+    if (seen++ === 0) console.log('[شوف] before شغال ✅')
+
+    // نجرب أكتر من مصدر للرسالة (الخام + اللي سيمبل جهزها)
+    const sources = []
+    if (m.message) sources.push(m.message)
+    if (m.msg && m.mtype) sources.push({ [m.mtype]: m.msg })
+    if (m.fakeObj?.message) sources.push(m.fakeObj.message)
+
+    for (const src of sources) {
+      const { msg, vo } = unwrap(src)
+      const med = mediaOf(msg)
+      if (!med) continue
+      const isVO = vo || !!med.node.viewOnce || /viewonce/i.test(m.mtype || '')
+      if (!isVO) continue
+
+      const id = m.key?.id
+      console.log('[شوف] شفت رسالة مرة واحدة:', id, med.type, '| mtype:', m.mtype)
+      if (!id || cache.has(id)) return false
+      if (Number(med.node.fileLength || 0) > MAX_ITEM) return false
+      download(med.node, med.type)
+        .then(buffer => {
+          put(id, { type: med.type, node: med.node, buffer, t: Date.now() })
+          console.log('[شوف] اتحفظت:', id, med.type, Math.round(buffer.length / 1024) + 'KB')
+        })
+        .catch(e => console.log('[شوف] فشل الحفظ:', id, e?.message))
+      return false
+    }
+  } catch (e) { console.log('[شوف] before error:', e?.message) }
   return false
 }
 
