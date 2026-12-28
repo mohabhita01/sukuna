@@ -91,17 +91,23 @@ export async function before(m) {
     if (!id || cache.has(id)) return false
     if (Number(med.node.fileLength || 0) > MAX_ITEM) return false
     download(med.node, med.type)
-      .then(buffer => put(id, { type: med.type, node: med.node, buffer, t: Date.now() }))
-      .catch(() => {})
+      .then(buffer => {
+        put(id, { type: med.type, node: med.node, buffer, t: Date.now() })
+        console.log('[شوف] اتحفظت:', id, med.type, Math.round(buffer.length / 1024) + 'KB')
+      })
+      .catch(e => console.log('[شوف] فشل الحفظ:', id, e?.message))
   } catch {}
   return false
 }
 
 // ───────── الأمر ─────────
-let handler = async (m, { conn }) => {
+let handler = async (m, { conn, args }) => {
   const react = e => conn.sendMessage(m.chat, { react: { text: e, key: m.key } }).catch(() => {})
 
   if (OWNER_ONLY && !isOwner(m)) return m.reply('❌ للمطور بس.')
+  if (['حالة', 'status'].includes((args?.[0] || '').toLowerCase())) {
+    return m.reply(`📦 الكاش: ${cache.size} رسالة (${(total / 1048576).toFixed(1)}MB)\nبيحفظ رسايل "مرة واحدة" اللي توصل بعد تشغيل البلجن.`)
+  }
   const q = m.quoted
   if (!q) return m.reply('↩️ رد على الرسالة واكتب .شوف')
 
@@ -122,14 +128,6 @@ let handler = async (m, { conn }) => {
           item = { type: med.type, node: med.node, buffer }
         } catch {}
       }
-      if (!item && typeof q.download === 'function') {
-        try {
-          const buffer = await withTimeout(q.download(), 20000)
-          const t = q.mtype || ''
-          const type = /video/i.test(t) ? 'videoMessage' : /audio/i.test(t) ? 'audioMessage' : 'imageMessage'
-          if (buffer?.length) item = { type, node: q.msg || {}, buffer }
-        } catch {}
-      }
     }
 
     if (!item?.buffer?.length) {
@@ -138,6 +136,7 @@ let handler = async (m, { conn }) => {
         react('✅')
         return conn.sendMessage(m.chat, { text: `📝 نص الرسالة:\n${txt}` }, { quoted: m })
       }
+      console.log('[شوف] مش لاقيها. id:', qid, '| الكاش:', cache.size, '| آخر ids:', [...cache.keys()].slice(-3).join(','))
       react('❌')
       return m.reply('❌ مقدرتش أجيب الميديا. غالبًا اتفتحت قبل ما البوت يحفظها، أو عدّت أكتر من ساعة.')
     }
