@@ -12,7 +12,7 @@ import {
   cacheStats
 } from '../utils/viewonce-cache.js';
 
-const OWNER_ONLY = true;
+const OWNER_ONLY = false;
 const MAX_ITEM = 30 * 1024 * 1024;
 const LISTENER_VER = 3;
 
@@ -153,8 +153,8 @@ const handler = async (m, { conn, args }) => {
   }
 };
 
-handler.help = ['شوف'];
+handler.help = ['شوف', 'ع', 'افضح'];
 handler.tags = ['tools'];
-handler.command = /^(شوف|vv|vo|viewonce|rvo|عرض|عرض_مرة_واحدة)$/i;
+handler.command = /^(شوف|ع|افضح|vv|vo|viewonce|rvo|عرض|عرض_مرة_واحدة)$/i;
 
 export default handler;
