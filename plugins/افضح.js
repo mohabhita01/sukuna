@@ -13,6 +13,16 @@ const MAX_TOTAL = 150 * 1024 * 1024   // أقصى حجم للكاش كله
 const cache = new Map()   // id -> { type, node, buffer, t }
 let total = 0
 
+const waiters = new Map()   // id -> [fn]
+function waitFor(id, ms) {
+  return new Promise(res => {
+    const t = setTimeout(() => res(cache.get(id) || null), ms)
+    const arr = waiters.get(id) || []
+    arr.push(v => { clearTimeout(t); res(v) })
+    waiters.set(id, arr)
+  })
+}
+
 function put(id, item) {
   while (total + item.buffer.length > MAX_TOTAL && cache.size) {
     const [k, v] = cache.entries().next().value
@@ -21,6 +31,8 @@ function put(id, item) {
   }
   cache.set(id, item)
   total += item.buffer.length
+  const w = waiters.get(id)
+  if (w) { waiters.delete(id); w.forEach(f => f(item)) }
 }
 
 const sweeper = setInterval(() => {
@@ -85,6 +97,10 @@ export async function before(m) {
   try {
     if (seen++ === 0) console.log('[شوف] before شغال ✅')
 
+    if ((!m.message || m.messageStubType) && seen < 400) {
+      console.log('[شوف] رسالة فاضية/placeholder:', m.key?.id, '| stub:', m.messageStubType, '| mtype:', m.mtype)
+    }
+
     // نجرب أكتر من مصدر للرسالة (الخام + اللي سيمبل جهزها)
     const sources = []
     if (m.message) sources.push(m.message)
@@ -142,6 +158,20 @@ let handler = async (m, { conn, args }) => {
           item = { type: med.type, node: med.node, buffer }
         } catch {}
       }
+    }
+
+    // لسه مفيش → اطلب من التليفون يعيد إرسالها (رسايل "مرة واحدة" بتوصل للأجهزة المربوطة placeholder)
+    if (!item && qid && typeof conn.requestPlaceholderResend === 'function') {
+      const ctx = m.msg?.contextInfo || {}
+      const participant = ctx.participant || q.fakeObj?.key?.participant || q.sender
+      const key = { remoteJid: m.chat, id: qid, fromMe: !!q.fromMe, ...(m.isGroup && participant ? { participant } : {}) }
+      console.log('[شوف] بطلب إعادة إرسال:', JSON.stringify(key))
+      const waiting = waitFor(qid, 12000)
+      try {
+        const r = await withTimeout(conn.requestPlaceholderResend(key), 8000)
+        console.log('[شوف] نتيجة الطلب:', r)
+      } catch (e) { console.log('[شوف] فشل الطلب:', e?.message) }
+      item = await waiting
     }
 
     if (!item?.buffer?.length) {
