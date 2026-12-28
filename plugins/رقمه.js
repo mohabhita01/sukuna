@@ -1,125 +1,79 @@
-// plugins/رقمه.js — رد على شخص (أو منشنه) واكتب .رقمه يجيب الرقم والـ JID والـ LID
+// plugins/افضح.js — استعلام عن يوزر واتساب (جلب الرقم أو الـ LID)
 
-import fs from 'fs'
+import { USyncQuery, USyncUser } from '@whiskeysockets/baileys';
 
-const MAP_FILE = './data/lid-map.json'
-let MAP = {}
-try { MAP = JSON.parse(fs.readFileSync(MAP_FILE, 'utf8')) } catch {}
-let dirty = false
-const t = setInterval(() => {
-  if (!dirty) return
-  dirty = false
-  try { fs.mkdirSync('./data', { recursive: true }); fs.writeFileSync(MAP_FILE, JSON.stringify(MAP)) } catch {}
-}, 30000)
-t.unref?.()
+const handler = async (m, { conn, args, text }) => {
+  const react = (e) => conn.sendMessage(m.chat, { react: { text: e, key: m.key } }).catch(() => {});
 
-const lidKey = j => String(j).split(':')[0].split('@')[0]
+  // جلب اليوزر من النص أو من المنشن
+  let username = (text || '').trim().replace(/^@/, '');
+  if (!username && m.mentionedJid && m.mentionedJid.length > 0) {
+    // لو منشن مستخدم عادي، نجيب الرقم بتاعه على طول
+    const jid = m.mentionedJid[0];
+    const num = jid.split('@')[0];
+    return m.reply(`📊 بيانات الرقم · HELM\n\n▸ الرقم: +${num}\n▸ الحالة: منشن مباشر`);
+  }
 
-// بيتعلم ربط LID ↔ رقم من أي رسالة
-function learn(a, b) {
-  const v = [a, b].filter(Boolean).map(String)
-  const lid = v.find(x => x.endsWith('@lid'))
-  const pn = v.find(x => x.endsWith('@s.whatsapp.net'))
-  if (!lid || !pn) return
-  const val = pn.split(':')[0].split('@')[0] + '@s.whatsapp.net'
-  if (MAP[lidKey(lid)] !== val) { MAP[lidKey(lid)] = val; dirty = true }
-}
+  if (!username) {
+    return m.reply('❌ اكتب اليوزر بعد الأمر.\nمثال: .افضح z80c');
+  }
 
-export async function before(m) {
+  await react('⏳');
+
   try {
-    const k = m.key || {}
-    learn(k.participant, k.participantAlt)
-    learn(k.participant, k.participantPn)
-    learn(k.participant, m.sender)
-    learn(k.remoteJid, k.remoteJidAlt)
-    learn(k.remoteJid, k.senderPn)
-  } catch {}
-  return false
-}
-
-const digits = j => String(j || '').split('@')[0].split(':')[0].replace(/\D/g, '')
-
-async function resolveIds(conn, m, target) {
-  let jid = target.endsWith('@s.whatsapp.net') ? target : null
-  let lid = target.endsWith('@lid') ? target : null
-
-  // من بيانات الجروب (فيها الرقم الحقيقي والـ LID)
-  if (m.isGroup) {
-    try {
-      const md = await conn.groupMetadata(m.chat)
-      const p = md.participants.find(x => [x.id, x.jid, x.lid, x.phoneNumber].some(v => v && v === target))
-      if (p) {
-        const pn = [p.phoneNumber, p.jid, p.id].find(v => v && v.endsWith('@s.whatsapp.net'))
-        const ln = [p.lid, p.id, p.jid].find(v => v && v.endsWith('@lid'))
-        jid = jid || pn || null
-        lid = lid || ln || null
-        learn(pn, ln)
-      }
-    } catch {}
-  }
-
-  // من اللي اتعلمه البلجن من رسايل الناس
-  if (!jid && lid && MAP[lidKey(lid)]) jid = MAP[lidKey(lid)]
-
-  // من جهات الاتصال المخزنة
-  if (!jid && lid) {
-    try {
-      const cs = conn.contacts || conn.store?.contacts || {}
-      for (const [k, c] of Object.entries(cs)) {
-        if (c && (c.lid === lid || c.lidJid === lid)) {
-          const pn = [c.id, k, c.phoneNumber, c.jid].find(v => v && String(v).endsWith('@s.whatsapp.net'))
-          if (pn) { jid = pn; break }
-        }
-      }
-    } catch {}
-  }
-
-  // من مخزن الـ LID في باليز (لو النسخة بتدعمه)
-  if (!jid && lid) {
-    try {
-      const lm = conn.signalRepository?.lidMapping
-      const r = (await lm?.getPNForLID?.(lid)) || (await lm?.getPNForLID?.(lidKey(lid)))
-      if (r) jid = String(r).includes('@') ? r : r + '@s.whatsapp.net'
-    } catch {}
-  }
-  return { jid, lid }
-}
-
-let handler = async (m, { conn, args }) => {
-  const target = m.quoted?.sender || m.mentionedJid?.[0] || m.sender
-  if (!target) return m.reply('↩️ رد على رسالة الشخص أو منشنه، واكتب .رقمه')
-
-  if ((args?.[0] || '') === 'debug') {
-    let p = null
-    try { p = (await conn.groupMetadata(m.chat)).participants.find(x => [x.id, x.jid, x.lid, x.phoneNumber].some(v => v && v === target)) } catch {}
-    const info = {
-      target, participant: p,
-      contact: (conn.contacts || conn.store?.contacts || {})[target],
-      quotedKey: m.quoted?.fakeObj?.key, myKey: m.key,
-      hasLidMapping: !!conn.signalRepository?.lidMapping, mapSize: Object.keys(MAP).length
+    // فحص لو Baileys فيها USyncQuery
+    if (!USyncQuery || !USyncUser) {
+      await react('❌');
+      return m.reply('❌ نسخة Baileys عندك مش فيها USyncQuery. محتاج تحدث المكتبة.');
     }
-    let out = ''
-    try { out = JSON.stringify(info, (k, v) => typeof v === 'bigint' ? String(v) : v, 1) } catch (e) { out = String(e) }
-    return m.reply(out.slice(0, 3000))
+
+    const query = new USyncQuery()
+      .withContactProtocol()
+      .withLIDProtocol();
+
+    const user = new USyncUser().withUsername(username);
+    query.withUser(user);
+
+    const result = await conn.executeUSyncQuery(query);
+    const entry = result?.list?.[0];
+
+    if (!entry) {
+      await react('❌');
+      return m.reply(`❌ مفيش نتيجة لليوزر: ${username}`);
+    }
+
+    let lines = [`📊 بيانات الرقم · HELM`, ``];
+
+    if (entry.pn) {
+      // واتساب رجع رقم الهاتف
+      const num = String(entry.pn).split('@')[0];
+      lines.push(`▸ الرقم: +${num}`);
+    } else {
+      lines.push(`▸ الرقم: محجوب من واتساب`);
+    }
+
+    if (entry.lid) {
+      lines.push(`▸ الـ ID: ${entry.lid}`);
+    }
+
+    if (entry.username) {
+      lines.push(`▸ الاسم: ${entry.username}`);
+    }
+
+    lines.push(``, `📌 ملاحظة: لو الرقم محجوب، ده لأن المستخدم مفعّل اسم مستخدم ومالوش تفاعل حديث معاك.`);
+
+    await react('✅');
+    return m.reply(lines.join('\n'));
+
+  } catch (e) {
+    console.error('[افضح]', e);
+    await react('❌');
+    return m.reply(`❌ حصل خطأ أثناء الاستعلام:\n${e?.message || e}`);
   }
+};
 
-  const { jid, lid } = await resolveIds(conn, m, target)
-  const num = jid ? digits(jid) : ''
-  let name = ''
-  try { name = (await conn.getName?.(jid || target)) || '' } catch {}
+handler.help = ['افضح', 'رقم'];
+handler.tags = ['tools'];
+handler.command = /^(افضح|رقم|userinfo|whois)$/i;
 
-  const lines = ['📱 *معلومات الشخص*', '']
-  if (name) lines.push(`👤 الاسم: ${name}`)
-  lines.push(num ? `📞 الرقم: +${num}` : '📞 الرقم: مخفي (واتساب مديني LID بس ومقدرتش أطلعه)\n💡 خليه يبعت أي رسالة في الجروب وجرّب تاني، البلجن بيتعلم الرقم من رسايله')
-  lines.push(`🆔 JID: ${jid || '—'}`)
-  if (lid) lines.push(`🔗 LID: ${lid}`)
-  if (num) lines.push('', `💬 wa.me/${num}`)
-
-  await conn.sendMessage(m.chat, { text: lines.join('\n') }, { quoted: m })
-}
-
-handler.help = ['رقمه']
-handler.tags = ['tools']
-handler.command = /^(رقمه|رقمو|رقم_الشخص|jid)$/i
-
-export default handler
+export default handler;
